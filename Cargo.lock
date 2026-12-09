@@ -897,6 +897,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "core"
+version = "0.1.0"
+dependencies = [
+ "cel-core",
+ "event",
+ "jiff",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toasty",
+ "uuid",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -10,7 +10,7 @@ members = [
     "crates/scheduler",
     "crates/coordinator",
     "crates/catalog",
-    "crates/metrics",
+    "crates/metrics", "crates/core",
 ]
 resolver = "2"
 
