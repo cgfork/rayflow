@@ -1,6 +1,7 @@
 //! Job assignments and execution outcomes reported by agents.
-
-use uuid::Uuid;
+//!
+pub mod domain;
+pub mod mysql;
 
 use crate::Id;
 
@@ -16,7 +17,7 @@ pub struct Job<I, D> {
 /// It reports an outcome using that same UUID and the [`Job::id`] returned with
 /// the assignment. The scheduler chooses the payload and how to persist reports.
 #[allow(async_fn_in_trait)]
-pub trait Scheduler {
+pub trait JobScheduler<T> {
     /// Stable identifier of a job assignment, used in subsequent outcome reports.
     type JobId: Id;
 
@@ -35,22 +36,28 @@ pub trait Scheduler {
     /// drop the iterator before calling another operation on the scheduler.
     async fn schedule(
         &mut self,
-        agent_id: Uuid,
+        target: T,
     ) -> Result<impl Iterator<Item = Job<Self::JobId, Self::JobData<'_>>>, Self::Err>;
 
     /// Records that `agent_id` completed `job_id` successfully.
-    async fn succeed(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
+    async fn succeed(&mut self, job_id: Self::JobId, target: T) -> Result<(), Self::Err>;
 
     /// Records cancellation of the assignment identified by `job_id` and `agent_id`.
-    async fn cancel(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
+    async fn cancel(&mut self, job_id: Self::JobId, target: T) -> Result<(), Self::Err>;
 
     /// Records that `agent_id` reported an execution failure for `job_id`.
-    async fn fail(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
+    async fn fail(&mut self, job_id: Self::JobId, target: T) -> Result<(), Self::Err>;
 
     /// Records that `agent_id` stopped execution of `job_id` and reported termination.
-    async fn terminate(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
+    async fn terminate(&mut self, job_id: Self::JobId, target: T) -> Result<(), Self::Err>;
 
     /// Records that `agent_id` yielded `job_id`, ending the assignment so its
     /// node can be resumed later.
-    async fn r#yield(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
+    async fn r#yield(&mut self, job_id: Self::JobId, target: T) -> Result<(), Self::Err>;
+}
+
+#[allow(async_fn_in_trait)]
+pub trait JobDispatcher<T> {
+    type Err;
+    async fn dispatch(&mut self, task: T) -> Result<(), Self::Err>;
 }

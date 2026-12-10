@@ -7,9 +7,12 @@ license.workspace = true
 [dependencies]
 cel-core = { workspace = true }
 event = { workspace = true }
-jiff = { workspace = true }
+jiff = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
+serde_with = { workspace = true, features = ["jiff_0_2"]}
 thiserror = { workspace = true }
-toasty = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+toasty = { workspace = true, features = ["migration"] }
+url = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }

@@ -16,15 +16,13 @@ pub struct DAG {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    #[serde(default)]
-    pub node_count: usize,
-    #[serde(default)]
+    #[serde(skip)]
     pub updated_at: Timestamp,
-    #[serde(default)]
+    #[serde(skip)]
     pub updated_by: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub created_at: Timestamp,
-    #[serde(default)]
+    #[serde(skip)]
     pub created_by: String,
     pub nodes: Vec<Node>,
     /// Directed edges as `(from, to)` node-id pairs.
@@ -74,7 +72,6 @@ impl Graph for DAG {
 
     fn delete_node(&mut self, node_id: Self::NodeId) {
         self.nodes.retain(|node| node.id != node_id);
-        self.node_count = self.nodes.len();
         self.edges
             .retain(|&(from, to)| from != node_id && to != node_id);
     }
@@ -84,7 +81,6 @@ impl Graph for DAG {
         Self: 'graph,
     {
         self.nodes.push(node);
-        self.node_count = self.nodes.len();
     }
 }
 
@@ -95,7 +91,6 @@ pub enum DagDiff {
     Id((Uuid, Uuid)),
     Name((String, String)),
     Version((u64, u64)),
-    NodeCount((usize, usize)),
     UpdatedAt((Timestamp, Timestamp)),
     UpdatedBy((String, String)),
     CreatedAt((Timestamp, Timestamp)),
@@ -111,7 +106,6 @@ impl Diff for DAG {
             self.id.diff(&other.id).map(DagDiff::Id),
             self.name.diff(&other.name).map(DagDiff::Name),
             value_diff(&self.version, &other.version).map(DagDiff::Version),
-            value_diff(&self.node_count, &other.node_count).map(DagDiff::NodeCount),
             value_diff(&self.updated_at, &other.updated_at).map(DagDiff::UpdatedAt),
             self.updated_by
                 .diff(&other.updated_by)
@@ -206,7 +200,7 @@ mod tests {
             graph.add_node(serde_json::from_value(node).unwrap());
         }
         graph.add_edge(producer, consumer);
-        assert_eq!(graph.node_count, 2);
+        assert_eq!(graph.nodes.len(), 2);
         assert_eq!(
             graph.incoming_edges(consumer).collect::<Vec<_>>(),
             [producer]
@@ -234,7 +228,7 @@ mod tests {
         );
 
         decoded.delete_node(producer);
-        assert_eq!(decoded.node_count, 1);
+        assert_eq!(decoded.nodes.len(), 1);
         assert_eq!(decoded.edges().count(), 0);
     }
 
@@ -254,7 +248,6 @@ mod tests {
             id: Uuid::from_u128(100),
             name: "previous".into(),
             version: 2,
-            node_count: 2,
             updated_at: Timestamp::from_second(2).unwrap(),
             updated_by: "previous editor".into(),
             created_at: Timestamp::from_second(1).unwrap(),
@@ -266,7 +259,6 @@ mod tests {
             id: Uuid::from_u128(101),
             name: "current".into(),
             version: 3,
-            node_count: 3,
             updated_at: Timestamp::from_second(4).unwrap(),
             updated_by: "current editor".into(),
             created_at: Timestamp::from_second(3).unwrap(),
@@ -286,7 +278,6 @@ mod tests {
                 DagDiff::Id((before.id, after.id)),
                 DagDiff::Name(("previous".into(), "current".into())),
                 DagDiff::Version((2, 3)),
-                DagDiff::NodeCount((2, 3)),
                 DagDiff::UpdatedAt((before.updated_at, after.updated_at)),
                 DagDiff::UpdatedBy(("previous editor".into(), "current editor".into())),
                 DagDiff::CreatedAt((before.created_at, after.created_at)),
@@ -319,7 +310,6 @@ mod tests {
                     assets: vec![],
                 })
                 .collect(),
-            node_count: ids.len(),
             edges: edges.to_vec(),
             ..Default::default()
         }
@@ -361,7 +351,7 @@ mod tests {
 
         wrapped.delete_edge(first, second);
         wrapped.delete_node(first);
-        assert_eq!(graph.node_count, 1);
+        assert_eq!(graph.nodes.len(), 1);
         assert!(graph.edges.is_empty());
         assert_eq!(graph.nodes[0].id, second);
     }

@@ -15,8 +15,10 @@ use uuid::Uuid;
 use super::{DraftGraphStore, GraphStore, domain::dag::DAG};
 pub use crate::errors::Error;
 use crate::{
+    ValueSignedDurationExt,
     errors::GraphError,
     pagination::{Page, PageRequest},
+    scheduler::mysql::NodeConfig,
 };
 
 /// One version of a graph, including audit metadata.
@@ -79,7 +81,6 @@ fn decode_graph(record: Graph) -> Result<DAG, Error> {
     graph.id = record.uuid;
     graph.name = record.name;
     graph.version = record.version;
-    graph.node_count = graph.nodes.len();
     graph.updated_at = record.updated_at;
     graph.updated_by = record.updated_by;
     graph.created_at = record.created_at;
@@ -91,24 +92,11 @@ fn decode_draft(record: &DraftGraph) -> Result<DAG, Error> {
     let mut graph = DAG::deserialize(&record.graph.0)?;
     graph.id = record.uuid;
     graph.name.clone_from(&record.name);
-    graph.node_count = graph.nodes.len();
     graph.updated_at = record.updated_at;
     graph.updated_by.clone_from(&record.updated_by);
     graph.created_at = record.created_at;
     graph.created_by.clone_from(&record.created_by);
     Ok(graph)
-}
-
-async fn draft_record(db: &mut impl Executor, graph_id: Uuid) -> Result<DraftGraph, Error> {
-    DraftGraph::filter_by_uuid(graph_id)
-        .first()
-        .exec(db)
-        .await?
-        .ok_or(Error::Graph {
-            graph_id,
-            version: None,
-            kind: GraphError::NotFound,
-        })
 }
 
 impl<B: Executor> DraftGraphStore<Uuid> for B {
@@ -134,13 +122,21 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
     }
 
     async fn read(&mut self, graph_id: Uuid) -> Result<DAG, Error> {
-        let draft = draft_record(self, graph_id).await?;
+        let draft = DraftGraph::filter_by_uuid(graph_id)
+            .first()
+            .exec(self)
+            .await?
+            .ok_or(Error::Graph {
+                graph_id,
+                version: None,
+                kind: GraphError::NotFound,
+            })?;
+
         decode_draft(&draft)
     }
 
     async fn write(&mut self, graph: &DAG, actor: &str) -> Result<(), Error> {
         let mut graph = graph.clone();
-        graph.node_count = graph.nodes.len();
         graph.updated_at = audit_timestamp();
         graph.updated_by = actor.to_owned();
         let existing = DraftGraph::filter_by_uuid(graph.id)
@@ -178,14 +174,11 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
 
     /// Starts a transaction or savepoint, leaving any outer transaction to the caller.
     async fn publish(&mut self, graph_id: Uuid, actor: &str) -> Result<(), Error> {
-        let mut tx = self.transaction().await?;
-        let mut draft = draft_record(&mut tx, graph_id).await?;
-        let mut graph = decode_draft(&draft)?;
-
+        let mut graph = self.read(graph_id).await?;
         let latest = Graph::filter_by_uuid(graph_id)
             .order_by(Graph::fields().version().desc())
             .first()
-            .exec(&mut tx)
+            .exec(self)
             .await?;
         graph.version = latest
             .map_or(0, |record| record.version)
@@ -200,9 +193,7 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
         graph.updated_by = actor.to_owned();
         graph.created_at = graph.updated_at;
         graph.created_by = graph.updated_by.clone();
-        let mut payload = serde_json::to_value(&graph)?;
-        // Preserve extra fields from the draft's nodes.
-        payload["nodes"] = draft.graph.0["nodes"].take();
+        let payload = serde_json::to_value(&graph)?;
         Graph::create()
             .uuid(graph.id)
             .name(graph.name.clone())
@@ -212,10 +203,60 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
             .created_at(graph.created_at)
             .created_by(graph.created_by.clone())
             .graph(Json(payload))
-            .exec(&mut tx)
+            .exec(self)
             .await?;
-        tx.commit().await?;
+
+        for node in graph.nodes {
+            let lease = node.settings.config["timeout"].as_millis();
+            NodeConfig::create()
+                .uuid(Uuid::new_v4())
+                .node_id(node.id)
+                .version(graph.version)
+                .name("default")
+                .annotation_match("")
+                .config(node.settings.config.clone())
+                .lease(lease)
+                .created_at(graph.created_at)
+                .updated_at(graph.updated_at)
+                .created_by(actor.to_owned())
+                .updated_by(actor.to_owned())
+                .exec(self)
+                .await?;
+            let config = node.settings.config.clone();
+            for (name, settings) in node.settings.overrides {
+                let mut named_config = config.clone();
+                merge(&mut named_config, settings);
+                let lease = named_config["timeout"].as_millis();
+                if let Some(annotation_match) = named_config["annotation_match"].as_str() {
+                    NodeConfig::create()
+                        .uuid(Uuid::new_v4())
+                        .node_id(node.id)
+                        .version(graph.version)
+                        .name(name)
+                        .annotation_match(annotation_match)
+                        .config(named_config)
+                        .lease(lease)
+                        .created_at(graph.created_at)
+                        .updated_at(graph.updated_at)
+                        .created_by(actor.to_owned())
+                        .updated_by(actor.to_owned())
+                        .exec(self)
+                        .await?;
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+pub fn merge(a: &mut Value, b: Value) {
+    match (a, b) {
+        (Value::Object(a_map), Value::Object(b_map)) => {
+            for (k, v) in b_map {
+                merge(a_map.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (a_val, b_val) => *a_val = b_val,
     }
 }
 
@@ -285,6 +326,7 @@ mod tests {
             "id": Uuid::nil(),
             "name": "payload name",
             "version": 1,
+            // Older stored graphs may contain a stale node count.
             "node_count": 0,
             "nodes": [
                 {
@@ -341,7 +383,13 @@ mod tests {
                 ..graph.clone()
             }
         );
-        assert_eq!(graph.node_count, 2);
+        assert_eq!(graph.nodes.len(), 2);
+        assert!(
+            serde_json::to_value(&graph)
+                .unwrap()
+                .get("node_count")
+                .is_none()
+        );
         assert_eq!(graph.created_by, "creator");
         assert_eq!(graph.updated_by, "editor");
         assert_eq!(graph.created_at.as_second(), 1);

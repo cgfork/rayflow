@@ -6,6 +6,7 @@
 #[cfg(doctest)]
 extern crate std as core;
 
+use jiff::SignedDuration;
 use toasty::{
     Executor,
     stmt::{Expr, IntoStatement},
@@ -56,4 +57,54 @@ pub async fn update_if(
         count += 1;
     }
     Ok(count)
+}
+
+#[allow(async_fn_in_trait)]
+pub trait Poller<I> {
+    const EVENT_NAME: &'static str = "";
+
+    type Err;
+
+    async fn poll(
+        &mut self,
+        maximum: usize,
+        config: poll::Config,
+    ) -> Result<impl Iterator<Item = I>, Self::Err>;
+
+    async fn ack(&mut self, offset: u64, config: poll::Config) -> Result<(), Self::Err>;
+}
+
+#[serde_with::serde_as]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+pub enum FlexSignedDuration {
+    // Handles numbers (10, -5, 1.5) and numeric strings ("10") as seconds
+    Seconds(
+        #[serde_as(as = "serde_with::PickFirst<(
+            serde_with::DurationSeconds<i64>,
+            serde_with::DurationSeconds<f64>,
+            serde_with::DurationSeconds<String>
+        )>")]
+        SignedDuration,
+    ),
+    // Handles jiff friendly strings ("500ms", "1m 30s") and ISO 8601 ("PT30S")
+    Jiff(SignedDuration),
+}
+
+pub trait ValueSignedDurationExt {
+    fn as_signed_duration(&self) -> Option<SignedDuration>;
+
+    fn as_millis(&self) -> Option<u64> {
+        self.as_signed_duration().map(|d| d.as_millis() as u64)
+    }
+}
+
+impl ValueSignedDurationExt for serde_json::Value {
+    fn as_signed_duration(&self) -> Option<SignedDuration> {
+        serde_json::from_value::<FlexSignedDuration>(self.clone())
+            .ok()
+            .map(|d| match d {
+                FlexSignedDuration::Seconds(sd) | FlexSignedDuration::Jiff(sd) => sd,
+            })
+    }
 }

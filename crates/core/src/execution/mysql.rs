@@ -8,6 +8,7 @@ use toasty::{Executor, Json};
 use uuid::Uuid;
 
 use crate::{
+    Poller,
     errors::{
         Error,
         ExecutionError::{self, NotFound},
@@ -15,11 +16,11 @@ use crate::{
     },
     execution::Status,
     graph::{ForkPoint, Graph, GraphStore},
-    update_if,
+    poll, update_if,
 };
 
 /// A run of a graph version for a `(data_id, graph_id)`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, toasty::Model)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "run"]
 #[unique(data_id, graph_id)]
 pub struct Run {
@@ -62,7 +63,7 @@ pub struct RunConfig {
 }
 
 /// A node's status within a run, one row per revision.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, toasty::Model)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "node_run"]
 #[unique(run_id, node_id, revision)]
 #[index(data_id, graph_id)]
@@ -117,6 +118,9 @@ pub struct Task {
     pub node_run_id: u64,
     /// Time at which the entry was created.
     pub created_at: Timestamp,
+    #[belongs_to(key = node_run_id, references = id)]
+    #[serde(default, skip_serializing_if = "toasty::Deferred::is_unloaded")]
+    pub node_run: toasty::Deferred<NodeRun>,
 }
 
 /// Drives the node state machine for a run identified by `(data_id, graph_id)`.
@@ -739,5 +743,37 @@ where
             .exec(self)
             .await?;
         self.rerun(data_id, graph_id, node_id, store).await
+    }
+}
+
+impl<E: Executor> Poller<Task> for E {
+    const EVENT_NAME: &'static str = "task";
+    type Err = Error;
+
+    async fn poll(
+        &mut self,
+        maximum: usize,
+        config: crate::poll::Config,
+    ) -> Result<impl Iterator<Item = Task>, Self::Err> {
+        let state = poll::load(self, Self::EVENT_NAME).await?;
+        let fields = Task::fields();
+        let rows = Task::all()
+            .filter(fields.task_offset().gt(state.offset))
+            .order_by(fields.task_offset().asc())
+            .limit(maximum)
+            .exec(self)
+            .await?;
+
+        let plan = poll::plan(rows, state, Timestamp::now(), |row| row.task_offset, config);
+        if plan.changed {
+            poll::save(self, Self::EVENT_NAME, plan.state).await?;
+        }
+
+        Ok(plan.rows.into_iter())
+    }
+
+    async fn ack(&mut self, offset: u64, config: crate::poll::Config) -> Result<(), Self::Err> {
+        poll::ack(self, Self::EVENT_NAME, offset, config).await?;
+        Ok(())
     }
 }
