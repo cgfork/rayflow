@@ -14,7 +14,10 @@ use uuid::Uuid;
 
 use super::{DraftGraphStore, GraphStore, domain::dag::DAG};
 pub use crate::errors::Error;
-use crate::pagination::{Page, PageRequest};
+use crate::{
+    errors::GraphError,
+    pagination::{Page, PageRequest},
+};
 
 /// One version of a graph, including audit metadata.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
@@ -101,7 +104,11 @@ async fn draft_record(db: &mut impl Executor, graph_id: Uuid) -> Result<DraftGra
         .first()
         .exec(db)
         .await?
-        .ok_or(Error::DraftNotFound(graph_id))
+        .ok_or(Error::Graph {
+            graph_id,
+            version: None,
+            kind: GraphError::NotFound,
+        })
 }
 
 impl<B: Executor> DraftGraphStore<Uuid> for B {
@@ -183,7 +190,11 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
         graph.version = latest
             .map_or(0, |record| record.version)
             .checked_add(1)
-            .ok_or(Error::VersionOverflow(graph_id))?;
+            .ok_or(Error::Graph {
+                graph_id,
+                version: None,
+                kind: GraphError::VersionOverflow,
+            })?;
 
         graph.updated_at = audit_timestamp();
         graph.updated_by = actor.to_owned();
@@ -251,7 +262,11 @@ impl<B: Executor> GraphStore<Uuid> for B {
             .first()
             .exec(self)
             .await?
-            .ok_or(Error::GraphNotFound { graph_id, version })?;
+            .ok_or(Error::Graph {
+                graph_id,
+                version,
+                kind: GraphError::NotFound,
+            })?;
         decode_graph(record)
     }
 }

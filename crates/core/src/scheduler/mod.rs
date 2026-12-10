@@ -10,36 +10,47 @@ pub struct Job<I, D> {
     pub job: D,
 }
 
-/// Assigns jobs to agents and accepts outcome reports for each job.
+/// Assigns work to agents and records their execution outcomes.
+///
+/// An agent requests assignments with its UUID through [`schedule`](Self::schedule).
+/// It reports an outcome using that same UUID and the [`Job::id`] returned with
+/// the assignment. The scheduler chooses the payload and how to persist reports.
 #[allow(async_fn_in_trait)]
 pub trait Scheduler {
-    /// Identifies a scheduled job in subsequent outcome reports.
+    /// Stable identifier of a job assignment, used in subsequent outcome reports.
     type JobId: Id;
-    /// Payload returned to the agent. It may borrow from the scheduler.
+
+    /// Execution payload paired with a job ID. It may borrow from the scheduler
+    /// for the duration of the scheduling iterator.
     type JobData<'a>
     where
         Self: 'a;
+
     /// Error returned while assigning jobs or recording their outcomes.
     type Err;
 
     /// Returns the jobs assigned to `agent_id` in this scheduling pass.
+    ///
+    /// An empty iterator means the pass produced no assignments. Consume or
+    /// drop the iterator before calling another operation on the scheduler.
     async fn schedule(
         &mut self,
         agent_id: Uuid,
     ) -> Result<impl Iterator<Item = Job<Self::JobId, Self::JobData<'_>>>, Self::Err>;
 
-    /// Records successful completion by the reporting agent.
+    /// Records that `agent_id` completed `job_id` successfully.
     async fn succeed(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
 
-    /// Records cancellation of the agent's job.
+    /// Records cancellation of the assignment identified by `job_id` and `agent_id`.
     async fn cancel(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
 
-    /// Records execution failure reported by the agent.
+    /// Records that `agent_id` reported an execution failure for `job_id`.
     async fn fail(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
 
-    /// Records termination of the agent's job.
+    /// Records that `agent_id` stopped execution of `job_id` and reported termination.
     async fn terminate(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
 
-    /// Records that the agent yielded the job so its node can be resumed later.
+    /// Records that `agent_id` yielded `job_id`, ending the assignment so its
+    /// node can be resumed later.
     async fn r#yield(&mut self, job_id: Self::JobId, agent_id: Uuid) -> Result<(), Self::Err>;
 }

@@ -1,5 +1,7 @@
 //! Errors defined by Rayflow's core crate.
 
+use std::fmt::{self, Display};
+
 use uuid::Uuid;
 
 /// Page sizes must be bounded and nonzero.
@@ -14,22 +16,65 @@ pub enum Error {
     Toasty(#[from] toasty::Error),
     #[error(transparent)]
     Event(#[from] event::Error),
-    #[error("invalid graph JSON: {0}")]
+    #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error("graph not found: {graph_id}, requested version: {version:?}")]
-    GraphNotFound {
+    #[error("graph({graph_id}{}) {kind}", fmt_version(.version))]
+    Graph {
         graph_id: Uuid,
         version: Option<u64>,
+        kind: GraphError,
     },
-    #[error("graph draft not found: {0}")]
-    DraftNotFound(Uuid),
-    #[error("graph version overflow: {0}")]
-    VersionOverflow(Uuid),
-    /// The node is not in a state required by the requested transition.
-    #[error("node {node} is not {expected} (status: {status})")]
-    InvalidTransition {
-        node: Uuid,
+
+    #[error("execution({graph_id}:{data_id}) {kind}")]
+    Execution {
+        graph_id: Uuid,
+        data_id: Uuid,
+        kind: ExecutionError,
+    },
+
+    #[error("run already started; rerun instead")]
+    AlreadyStarted,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GraphError {
+    #[error("not found")]
+    NotFound,
+    #[error("node({0}) not found")]
+    NodeNotFound(Uuid),
+    #[error("version overflow")]
+    VersionOverflow,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutionError {
+    #[error("not found")]
+    NotFound,
+    #[error("node({0}) not found")]
+    NodeNotFound(Uuid),
+    #[error("node({node_id}) status unexpected, expected {expected}, but {status}")]
+    Unexpected {
+        node_id: Uuid,
         expected: String,
         status: String,
     },
+    #[error("node({0}) modified concurrently")]
+    ConcurrentUpdate(Uuid),
+    #[error("node(0) upgrade to {1} failed")]
+    Upgrade(Uuid, u64),
+}
+
+struct OptionFmt<'a, T>(&'static str, &'a Option<T>, &'static str);
+
+impl<'a, T: Display> Display for OptionFmt<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(v) = self.1 {
+            write!(f, "{}{}{}", self.0, v, self.2)?;
+        }
+        Ok(())
+    }
+}
+
+fn fmt_version(version: &Option<u64>) -> impl Display + '_ {
+    OptionFmt("/", version, "")
 }
