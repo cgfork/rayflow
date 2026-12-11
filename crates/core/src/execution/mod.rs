@@ -4,7 +4,7 @@ pub mod mysql;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use crate::{Id, graph::Graph};
+use crate::Id;
 
 /// A request to start a graph run or change the execution state of its nodes.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]

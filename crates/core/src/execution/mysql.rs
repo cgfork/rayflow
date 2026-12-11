@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashMap},
-    ptr::read,
-};
+use std::collections::{BTreeSet, HashMap};
 
 use jiff::Timestamp;
 use toasty::{Executor, Json};
@@ -127,9 +124,9 @@ pub struct Task {
 ///
 /// Node operations target the run's current revision and return the owning
 /// [`Run`] on success. The Toasty implementation uses the supplied executor.
-/// Use a caller-owned transaction to commit node updates and task log writes
-/// together when invoking [`start`](Self::start), [`resume`](Self::resume), or
-/// [`succeed`](Self::succeed).
+/// Use a caller-owned transaction to commit run changes, node updates, and task
+/// appends together when invoking [`start`](Self::start), [`resume`](Self::resume),
+/// [`succeed`](Self::succeed), [`rerun`](Self::rerun), or [`upgrade`](Self::upgrade).
 #[allow(async_fn_in_trait)]
 pub trait RunExecutor {
     /// Updates a node's status and timestamp in the current run revision.
@@ -247,17 +244,15 @@ pub trait RunExecutor {
         S: GraphStore<Uuid, Err = Error>,
         S::G: Graph<GraphId = Uuid, NodeId = Uuid>;
 
-    /// Re-runs `node`, advancing the revision and marking it `Ready`.
+    /// Reruns `node_id` in a new revision and returns the updated run.
     ///
     /// The run must exist and the node's latest node run at or before the current
-    /// revision must be in a status that can be rerun (`Ready`,
-    /// `Succeeded`, `Failed` or `Terminated`); a node that is still `Running` or
-    /// `Pending` is rejected with [`ExecutionError::Unexpected`].
+    /// revision must be `Ready`, `Succeeded`, `Failed`, or `Terminated`.
+    /// A `Running` or `Pending` node yields [`ExecutionError::Unexpected`].
     ///
-    /// The run's revision is advanced and a fresh node run is written `Ready` at
-    /// the new revision; the node run of the prior revision is kept, so a rerun
-    /// preserves history rather than overwriting it. A fresh task is enqueued
-    /// for the new `Ready` node run. Returns the run id.
+    /// Marks prior executions of the node and its descendants ineffective,
+    /// preserving their history. Creates a fresh `Ready` node run and appends
+    /// its task.
     async fn rerun<S>(
         &mut self,
         data_id: Uuid,
@@ -269,6 +264,12 @@ pub trait RunExecutor {
         S: GraphStore<Uuid, Err = Error>,
         S::G: Graph<GraphId = Uuid, NodeId = Uuid>;
 
+    /// Switches the run to a published version and reruns `node_id` there.
+    ///
+    /// Loads the current and requested versions from `store`. The node must be
+    /// among the graph's [`shared_nodes`](ForkPoint::shared_nodes), or this
+    /// returns [`ExecutionError::Upgrade`]. The rerun advances the revision and
+    /// returns the updated run.
     async fn upgrade<S>(
         &mut self,
         data_id: Uuid,

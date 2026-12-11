@@ -1,9 +1,3 @@
-use core::{
-    execution::mysql::{NodeRun, Run, RunConfig, Task},
-    graph::mysql::{DraftGraph, Graph},
-    poll::PollOffset,
-    scheduler::mysql::{Job, NodeConfig},
-};
 use toasty::migration::{MigrationFile, MigrationSet};
 use url::Url;
 
@@ -17,6 +11,11 @@ const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         2,
         "job_config",
         include_str!("../../migrations/0002_job_config.sql"),
+    ),
+    MigrationFile::new(
+        3,
+        "sync_mysql_models",
+        include_str!("../../migrations/0003_sync_mysql_models.sql"),
     ),
 ]);
 
@@ -54,9 +53,7 @@ async fn initialize() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     let mut db = toasty::Db::builder()
-        .models(toasty::models!(
-            Graph, DraftGraph, Run, RunConfig, NodeRun, Task, NodeConfig, Job, PollOffset,
-        ))
+        .models(core::models())
         .connect(&database_url)
         .await?;
 

@@ -1,15 +1,19 @@
 use std::collections::HashMap;
 
 use jiff::Timestamp;
-use toasty::{Deferred, Executor};
+use serde::Serialize;
+use toasty::{Deferred, Executor, Json};
 use uuid::Uuid;
 
 use crate::{
-    errors::Error,
+    errors::{Error, JobError},
     execution::mysql::{NodeRun, RunConfig, Task},
     graph::cel,
-    scheduler::JobDispatcher,
+    scheduler::domain,
+    scheduler::{JobDispatcher, JobScheduler, domain::Agent},
+    update_if,
 };
+
 /// Lifecycle of a job, independent of its node's runtime status.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, toasty::Embed,
@@ -23,6 +27,7 @@ pub enum Status {
     Failed,
     Terminated,
 }
+
 /// A named configuration for a node at a given version.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "node_config"]
@@ -54,7 +59,7 @@ pub struct NodeConfig {
 }
 
 /// An execution instance created from a logical task and its effective configuration.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, toasty::Model)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "job"]
 pub struct Job {
     #[key]
@@ -148,6 +153,219 @@ impl<E: Executor> JobDispatcher<Task> for E {
             .await?;
         Ok(())
     }
+}
+
+/// A single CDI device and its usable GPU memory budget in bytes.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GpuDevice {
+    pub cdi_device: String,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, toasty::Model)]
+#[table = "agent_instance"]
+pub struct Instance {
+    #[key]
+    #[auto]
+    pub id: u64,
+    #[unique]
+    pub uuid: Uuid,
+    pub cpu_cores: u32,
+    pub memory_bytes: u64,
+    #[default(0)]
+    pub gpu_memory_bytes: u64,
+    #[column(type = json)]
+    pub gpu_devices: Option<Json<Vec<GpuDevice>>>,
+    pub active_jobs: u32,
+    pub first_seen_at: Timestamp,
+    pub last_seen_at: Timestamp,
+    #[index]
+    pub online_until: Timestamp,
+}
+
+/// The event a task run reports, driving its node's status.
+///
+/// Each event maps to the [`Command`] that applies it, so recording an event and
+/// replaying it are enough to drive a run forward.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize, toasty::Embed,
+)]
+#[column(rename_all = "PascalCase", type = varchar(16))]
+pub enum TaskAction {
+    /// Defers the task, driving `Ready`/`Running -> Pending`.
+    Yield,
+    /// Marks the node `Succeeded`.
+    Succeed,
+    /// Marks the node `Failed`.
+    Fail,
+    /// Marks the node `Terminated`.
+    Terminate,
+    /// Marks the node `Terminated`.
+    Cancel,
+}
+
+/// A task event recorded in the event log.
+///
+/// Events are stored append-only and consumed in offset order, so the outcome of
+/// a run can be reconstructed from — and driven by — the events recorded for it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
+#[table = "job_result"]
+pub struct JobResult {
+    /// Monotonic offset assigned when the event is appended.
+    #[key]
+    #[auto]
+    #[column("id")]
+    pub event_offset: u64,
+    /// Unique event identifier.
+    #[unique]
+    #[column("uuid")]
+    pub id: Uuid,
+    /// Identifier of the task whose run produced the event.
+    #[index]
+    pub job_id: Uuid,
+    /// Event the run reported.
+    pub action: TaskAction,
+    /// Time at which the event was created.
+    pub created_at: Timestamp,
+    #[belongs_to(key = job_id, references = uuid)]
+    #[serde(default)]
+    pub job: toasty::Deferred<Job>,
+}
+
+impl<E: Executor> JobScheduler<Agent> for E {
+    type JobId = Uuid;
+
+    type JobData<'a>
+        = domain::Job
+    where
+        Self: 'a;
+
+    type Err = Error;
+
+    async fn reclaim(
+        &mut self,
+        target: &Agent,
+    ) -> Result<HashMap<Self::JobId, super::Job<Self::JobId, Self::JobData<'_>>>, Self::Err> {
+        let jobs = Job::filter(
+            Job::fields()
+                .agent_id()
+                .eq(target.id)
+                .and(Job::fields().status().eq(Status::Polled)),
+        )
+        .exec(self)
+        .await?;
+        let mut reclaim_jobs = HashMap::new();
+        for job in jobs {
+            let task = job.task.get();
+            let node_run = NodeRun::get_by_id(self, task.node_run_id).await?;
+            let j = domain::Job {
+                id: job.uuid,
+                graph_id: task.graph_id,
+                version: node_run.version,
+                node_id: node_run.node_id,
+                task_id: task.id,
+                status: job.status,
+                config: None,
+                required_cpu_cores: job.required_cpu_cores,
+                required_memory_bytes: job.required_memory_bytes,
+                required_gpu_memory_bytes: job.required_gpu_memory_bytes,
+                assigned_gpu_cde_device: job.assigned_gpu_cdi_device,
+                expired_at: job.expired_at,
+                created_at: job.created_at,
+                updated_at: job.updated_at,
+            };
+            reclaim_jobs.insert(
+                job.uuid,
+                super::Job {
+                    id: job.uuid,
+                    job: j,
+                },
+            );
+        }
+        Ok(reclaim_jobs)
+    }
+
+    async fn schedule(
+        &mut self,
+        target: &Agent,
+    ) -> Result<impl Iterator<Item = super::Job<Self::JobId, Self::JobData<'_>>>, Self::Err> {
+        todo!()
+    }
+
+    async fn succeed(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
+        update_job(
+            self,
+            job_id,
+            target.id,
+            Status::Succeeded,
+            TaskAction::Succeed,
+        )
+        .await
+    }
+
+    async fn cancel(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
+        update_job(
+            self,
+            job_id,
+            target.id,
+            Status::Succeeded,
+            TaskAction::Succeed,
+        )
+        .await
+    }
+
+    async fn fail(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
+        update_job(self, job_id, target.id, Status::Failed, TaskAction::Fail).await
+    }
+
+    async fn terminate(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
+        update_job(
+            self,
+            job_id,
+            target.id,
+            Status::Terminated,
+            TaskAction::Terminate,
+        )
+        .await
+    }
+
+    async fn r#yield(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
+        update_job(self, job_id, target.id, Status::Yielded, TaskAction::Yield).await
+    }
+}
+
+async fn update_job(
+    executor: &mut impl Executor,
+    job_id: Uuid,
+    agent_id: Uuid,
+    status: Status,
+    action: TaskAction,
+) -> Result<(), Error> {
+    let updated = update_if(
+        executor,
+        Job::filter_by_uuid(job_id)
+            .update()
+            .status(status)
+            .updated_at(Timestamp::now()),
+        Job::fields()
+            .status()
+            .eq(Status::Polled)
+            .and(Job::fields().agent_id().eq(agent_id)),
+    )
+    .await?;
+    if updated == 0 {
+        return Err(Error::Job {
+            id: job_id,
+            kind: JobError::Conflict,
+        });
+    }
+    JobResult::create()
+        .job_id(job_id)
+        .action(action)
+        .created_at(Timestamp::now())
+        .exec(executor)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

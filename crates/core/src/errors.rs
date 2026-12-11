@@ -34,6 +34,9 @@ pub enum Error {
 
     #[error("run already started; rerun instead")]
     AlreadyStarted,
+
+    #[error("job({id}) {kind}")]
+    Job { id: Uuid, kind: JobError },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +65,12 @@ pub enum ExecutionError {
     ConcurrentUpdate(Uuid),
     #[error("node(0) upgrade to {1} failed")]
     Upgrade(Uuid, u64),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum JobError {
+    #[error("conflict")]
+    Conflict,
 }
 
 struct OptionFmt<'a, T>(&'static str, &'a Option<T>, &'static str);

@@ -1,25 +1,163 @@
+use std::collections::HashMap;
+
 use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::scheduler::mysql::Status;
+use crate::scheduler::mysql::{GpuDevice, Status};
 
-/// Agent Job
+/// A job an agent receives or tracks while executing a logical task.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Job {
+    /// Stable job identifier used to report execution outcomes.
     pub id: Uuid,
+    /// Identifier of the graph that owns the task.
     pub graph_id: Uuid,
+    /// Published graph version used by the node run.
     pub version: u64,
+    /// Identifier of the node within that graph.
     pub node_id: Uuid,
+    /// Identifier of the logical task that produced this job.
     pub task_id: Uuid,
+    /// Current state in the job lifecycle.
     pub status: Status,
-    /// Effective node configuration captured at dispatch.
-    pub config: Value,
-    pub image: String,
+    /// Effective node configuration, when included in the job payload.
+    /// Reclaimed jobs omit it.
+    pub config: Option<Value>,
+    /// Number of CPU cores the job requires.
     pub required_cpu_cores: u32,
+    /// Host memory the job requires, in bytes.
     pub required_memory_bytes: u64,
+    /// GPU memory the job requires, in bytes.
     pub required_gpu_memory_bytes: u64,
+    /// Container Device Interface (CDI) name of the assigned GPU, if any.
     pub assigned_gpu_cde_device: Option<String>,
-    pub expired_at: Timestamp,
+    /// Time when the job's execution lease expires, if an expiry is set.
+    pub expired_at: Option<Timestamp>,
+    /// Time when the job was created.
     pub created_at: Timestamp,
+    /// Time when the job record was last updated.
     pub updated_at: Timestamp,
+}
+
+/// An execution agent's advertised capacity and active job assignments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    /// Stable identifier used to claim jobs and report their outcomes.
+    pub id: Uuid,
+    /// Total CPU capacity in cores before subtracting active jobs.
+    pub cpu_cores: u32,
+    /// Total host memory budget in bytes before subtracting active jobs.
+    pub memory_bytes: u64,
+    /// Aggregate GPU memory budget in bytes before subtracting active jobs.
+    pub gpu_memory_bytes: u64,
+    /// Advertised GPU devices and their individual memory budgets.
+    pub gpu_devices: Vec<GpuDevice>,
+    /// Jobs whose resource requirements count against the agent's capacity.
+    pub active_jobs: Vec<Job>,
+    /// Time when the agent was first observed.
+    pub first_seen_at: Timestamp,
+    /// Time when the agent was most recently observed.
+    pub last_seen_at: Timestamp,
+}
+
+impl Agent {
+    /// Returns the CPU cores left after active job reservations, with a minimum of zero.
+    pub fn available_cpu_cores(&self) -> u32 {
+        self.cpu_cores.saturating_sub(
+            self.active_jobs
+                .iter()
+                .map(|j| j.required_cpu_cores)
+                .sum::<u32>(),
+        )
+    }
+
+    /// Returns the host memory bytes left after active job reservations, with a minimum of zero.
+    pub fn available_memory_bytes(&self) -> u64 {
+        self.memory_bytes.saturating_sub(
+            self.active_jobs
+                .iter()
+                .map(|j| j.required_memory_bytes)
+                .sum::<u64>(),
+        )
+    }
+
+    /// Returns the aggregate GPU memory bytes left after active job reservations,
+    /// with a minimum of zero.
+    pub fn available_gpu_memory_bytes(&self) -> u64 {
+        self.gpu_memory_bytes.saturating_sub(
+            self.active_jobs
+                .iter()
+                .map(|j| j.required_gpu_memory_bytes)
+                .sum::<u64>(),
+        )
+    }
+
+    /// Yields each advertised GPU in order with its remaining memory budget.
+    ///
+    /// Subtracts reservations only from jobs assigned to that device and
+    /// includes devices with zero bytes remaining.
+    pub fn available_gpu_devices(&self) -> impl Iterator<Item = GpuDevice> {
+        self.gpu_devices.iter().map(|device| {
+            let available = device.memory_bytes.saturating_sub(
+                self.active_jobs
+                    .iter()
+                    .map(|j| {
+                        if let Some(assigned_device) = &j.assigned_gpu_cde_device {
+                            if assigned_device == device.cdi_device.as_str() {
+                                j.required_gpu_memory_bytes
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    })
+                    .sum::<u64>(),
+            );
+            GpuDevice {
+                cdi_device: device.cdi_device.clone(),
+                memory_bytes: available,
+            }
+        })
+    }
+
+    /// Returns the remaining CPU cores, host memory bytes, aggregate GPU memory
+    /// bytes, and per-device GPU memory budgets, in that order.
+    ///
+    /// Accounts for active jobs in one pass and floors each remaining budget at
+    /// zero. Per-device budgets follow the advertised device order.
+    pub fn available_resources(&self) -> (u32, u64, u64, Vec<GpuDevice>) {
+        let mut cpu_cores = self.cpu_cores;
+        let mut memory_bytes = self.memory_bytes;
+        let mut gpu_memory_bytes = self.gpu_memory_bytes;
+        let mut reserved_by_device: HashMap<&str, u64> = HashMap::new();
+
+        for job in &self.active_jobs {
+            cpu_cores = cpu_cores.saturating_sub(job.required_cpu_cores);
+            memory_bytes = memory_bytes.saturating_sub(job.required_memory_bytes);
+            gpu_memory_bytes = gpu_memory_bytes.saturating_sub(job.required_gpu_memory_bytes);
+            if let Some(device) = job.assigned_gpu_cde_device.as_deref() {
+                let reserved = reserved_by_device.entry(device).or_default();
+                *reserved = reserved.saturating_add(job.required_gpu_memory_bytes);
+            }
+        }
+
+        let gpu_devices = self
+            .gpu_devices
+            .iter()
+            .map(|device| {
+                let reserved = reserved_by_device
+                    .get(device.cdi_device.as_str())
+                    .copied()
+                    .unwrap_or_default();
+                GpuDevice {
+                    cdi_device: device.cdi_device.clone(),
+                    memory_bytes: device.memory_bytes.saturating_sub(reserved),
+                }
+            })
+            .collect();
+        (cpu_cores, memory_bytes, gpu_memory_bytes, gpu_devices)
+    }
 }

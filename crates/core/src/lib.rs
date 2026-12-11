@@ -19,6 +19,21 @@ pub mod pagination;
 pub mod poll;
 pub mod scheduler;
 
+/// Returns all Toasty models for a Rayflow core database.
+pub fn models() -> toasty::ModelSet {
+    use crate::{
+        execution::mysql::{NodeRun, Run, RunConfig, Task},
+        graph::mysql::{DraftGraph, Graph},
+        poll::PollOffset,
+        scheduler::mysql::{Instance, Job, JobResult, NodeConfig},
+    };
+
+    toasty::models!(
+        Graph, DraftGraph, Run, RunConfig, NodeRun, Task, NodeConfig, Job, Instance, JobResult,
+        PollOffset,
+    )
+}
+
 /// A copyable identifier for graphs, nodes, and jobs.
 ///
 /// Equality and hashing allow identifiers to serve as lookup keys during graph
@@ -59,18 +74,32 @@ pub async fn update_if(
     Ok(count)
 }
 
+/// Reads events from an append-only log and tracks its acknowledged position.
+///
+/// Process events in offset order and acknowledge each offset after its work
+/// succeeds. Use the same [`poll::Config`] when polling and acknowledging so both
+/// operations apply the same policy to missing offsets.
 #[allow(async_fn_in_trait)]
 pub trait Poller<I> {
+    /// Identifies the log when storing its cursor. A backend that shares cursor
+    /// storage across logs gives each log a distinct name.
     const EVENT_NAME: &'static str = "";
 
+    /// Error returned by the log or its cursor storage.
     type Err;
 
+    /// Returns up to `maximum` events after the cursor, in ascending offset order.
+    ///
+    /// Waiting for a missing offset may yield a short batch or an empty iterator.
+    /// Returned events remain eligible for delivery until acknowledged.
     async fn poll(
         &mut self,
         maximum: usize,
         config: poll::Config,
     ) -> Result<impl Iterator<Item = I>, Self::Err>;
 
+    /// Acknowledges a processed offset and advances the cursor when allowed by
+    /// the gap policy. Offsets at or below the cursor have already been acknowledged.
     async fn ack(&mut self, offset: u64, config: poll::Config) -> Result<(), Self::Err>;
 }
 
@@ -91,9 +120,19 @@ pub enum FlexSignedDuration {
     Jiff(SignedDuration),
 }
 
+/// Interprets JSON configuration values as signed durations.
+///
+/// The implementation for [`serde_json::Value`] accepts numbers and numeric
+/// strings in seconds, including fractional seconds, as well as duration
+/// strings such as `"10s"` and `"PT30S"`.
 pub trait ValueSignedDurationExt {
+    /// Parses the value, returning `None` if it cannot represent a duration.
     fn as_signed_duration(&self) -> Option<SignedDuration>;
 
+    /// Returns the parsed duration in whole milliseconds, or `None` on a parse failure.
+    ///
+    /// The default implementation truncates fractional milliseconds and casts
+    /// the result to `u64`. Counts outside the `u64` range wrap.
     fn as_millis(&self) -> Option<u64> {
         self.as_signed_duration().map(|d| d.as_millis() as u64)
     }
