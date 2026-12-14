@@ -1,0 +1,202 @@
+use std::collections::HashMap;
+
+use core::{
+    errors::{Error, GraphError},
+    execution::mysql::{NodeRun, RunConfig, Task},
+    graph::{DraftGraphStore, domain::dag::DAG},
+    scheduler::{
+        JobDispatcher,
+        mysql::{Job, NodeConfig, Status},
+    },
+};
+use jiff::Timestamp;
+use serde_json::json;
+use toasty::Json;
+use uuid::Uuid;
+
+#[test]
+fn dispatch_pins_the_selected_resources_and_lease() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            check_dispatch(&url, false).await.unwrap();
+            check_dispatch(&url, true).await.unwrap();
+        });
+}
+
+async fn check_dispatch(url: &str, legacy: bool) -> Result<(), Error> {
+    let mut db = toasty::Db::builder()
+        .models(core::models())
+        .connect(url)
+        .await?;
+    let mut tx = db.transaction().await?;
+    let graph_id = Uuid::new_v4();
+    let node_id = Uuid::new_v4();
+    let assert_invalid_settings = |error: Error, version, expected: &str| {
+        let Error::Graph {
+            graph_id: graph,
+            version: actual_version,
+            kind:
+                GraphError::InvalidSettings {
+                    node_id: node,
+                    reason,
+                },
+        } = error
+        else {
+            panic!("unexpected dispatch error: {error}");
+        };
+        assert_eq!(
+            (graph, actual_version, node),
+            (graph_id, Some(version), node_id)
+        );
+        assert!(reason.contains(expected), "unexpected reason: {reason}");
+    };
+    let mut base = json!({
+        "image": "worker",
+        "command": ["run"],
+        "env": ["MODE=batch"],
+        "custom": {"preserved": true},
+        "timeout": "500ms"
+    });
+    let fields = if legacy {
+        &mut base["resource"]
+    } else {
+        &mut base
+    };
+    fields["cpu_cores"] = json!(2);
+    fields["memory_bytes"] = json!(8589934592_u64);
+    let graph: DAG = serde_json::from_value(json!({
+        "id": graph_id, "name": "test", "version": 0, "edges": [],
+        "nodes": [{
+            "id": node_id, "name": "work", "node_type": "docker",
+            "inputs": [], "outputs": [],
+            "settings": {
+                "config": base,
+                "overrides": {"gpu": {
+                    "annotation_match": "annotations.mode == 'gpu'",
+                    "command": ["run", "--gpu"],
+                    "timeout": "2s",
+                    "cpu_cores": 4,
+                    "gpu_memory_bytes": 4294967296_u64
+                }}
+            }
+        }]
+    }))?;
+    tx.write(&graph, "test").await?;
+    tx.publish(graph_id, "test").await?;
+
+    let now = Timestamp::now();
+    for gpu in [false, true] {
+        let run_id = Uuid::new_v4();
+        let data_id = Uuid::new_v4();
+        if gpu {
+            RunConfig::create()
+                .uuid(Uuid::new_v4())
+                .run_id(Some(run_id))
+                .annotation(Json(HashMap::from([("mode".into(), "gpu".into())])))
+                .created_at(now)
+                .updated_at(now)
+                .created_by("test")
+                .updated_by("test")
+                .exec(&mut tx)
+                .await?;
+        }
+        let node = NodeRun::create()
+            .uuid(Uuid::new_v4())
+            .run_id(run_id)
+            .data_id(data_id)
+            .graph_id(graph_id)
+            .node_id(node_id)
+            .version(1)
+            .revision(0)
+            .status("Ready")
+            .created_at(now)
+            .updated_at(now)
+            .exec(&mut tx)
+            .await?;
+        let task = Task::create()
+            .id(Uuid::new_v4())
+            .node_run_id(node.id)
+            .data_id(data_id)
+            .graph_id(graph_id)
+            .node_id(node_id)
+            .created_at(now)
+            .exec(&mut tx)
+            .await?;
+        tx.dispatch(task.clone()).await?;
+        let job = Job::filter_by_task_id(task.id).one().exec(&mut tx).await?;
+        assert_eq!(job.status, Status::Scheduled);
+        assert_eq!(job.expired_at, None);
+        assert_eq!(job.required_memory_bytes, 8589934592);
+        assert_eq!(job.config["image"], "worker");
+        assert_eq!(job.config.get("resource"), base.get("resource"));
+        assert_eq!(job.config["custom"], base["custom"]);
+        if gpu {
+            assert_eq!(job.config["command"], json!(["run", "--gpu"]));
+            assert_eq!(job.required_cpu_cores, 4);
+            assert_eq!(job.required_gpu_memory_bytes, 4294967296);
+            assert_eq!(job.lease_ms, 2000);
+        } else {
+            assert_eq!(job.config, base);
+            assert_eq!(job.required_cpu_cores, 2);
+            assert_eq!(job.required_gpu_memory_bytes, 0);
+            assert_eq!(job.lease_ms, 500);
+        }
+
+        let name = if gpu { "gpu" } else { "default" };
+        let mut malformed = job.config.clone();
+        malformed["command"] = json!("run");
+        NodeConfig::filter_by_node_id_and_version_and_name(node_id, 1, name)
+            .update()
+            .config(malformed)
+            .exec(&mut tx)
+            .await?;
+        assert_invalid_settings(tx.dispatch(task.clone()).await.unwrap_err(), 1, "sequence");
+        for (lease, reason) in [
+            (None, "missing lease"),
+            (Some(0), "invalid lease of 0 ms"),
+            (Some(i64::MAX as u64), "invalid lease"),
+        ] {
+            NodeConfig::filter_by_node_id_and_version_and_name(node_id, 1, name)
+                .update()
+                .config(job.config.clone())
+                .lease(lease)
+                .exec(&mut tx)
+                .await?;
+            assert_invalid_settings(tx.dispatch(task.clone()).await.unwrap_err(), 1, reason);
+        }
+        NodeConfig::filter_by_node_id_and_version_and_name(node_id, 1, name)
+            .update()
+            .lease(Some(1000))
+            .config(json!({"image": "worker", "cpu_cores": 1}))
+            .exec(&mut tx)
+            .await?;
+        assert_invalid_settings(
+            tx.dispatch(task.clone()).await.unwrap_err(),
+            1,
+            "memory_bytes",
+        );
+        // No settings have been published for version 2.
+        NodeRun::filter_by_id(node.id)
+            .update()
+            .version(2)
+            .exec(&mut tx)
+            .await?;
+        assert_invalid_settings(
+            tx.dispatch(task.clone()).await.unwrap_err(),
+            2,
+            "no matching or default configuration",
+        );
+        assert_eq!(
+            Job::filter_by_task_id(task.id).one().exec(&mut tx).await?,
+            job
+        );
+    }
+    tx.rollback().await?;
+    Ok(())
+}

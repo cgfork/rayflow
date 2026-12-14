@@ -1,14 +1,17 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use toasty::{Deferred, Executor, Json};
 use uuid::Uuid;
 
 use crate::{
-    errors::{Error, JobError},
+    errors::{Error, GraphError, JobError},
     execution::mysql::{NodeRun, RunConfig, Task},
-    graph::cel,
+    graph::{
+        cel,
+        domain::{DockerSettings, docker},
+    },
     scheduler::domain,
     scheduler::{JobDispatcher, JobScheduler, domain::Agent},
     update_if,
@@ -75,6 +78,8 @@ pub struct Job {
     #[column(type = json)]
     #[serde(default)]
     pub config: serde_json::Value,
+    /// Pinned lifetime for each delivery. The expiry clock starts at claim time.
+    pub lease_ms: u64,
     /// Minimum CPU capacity required to run this job.
     pub required_cpu_cores: u32,
     /// Minimum memory capacity required to run this job.
@@ -116,6 +121,7 @@ impl<E: Executor> JobDispatcher<Task> for E {
         let node_run = task.node_run.get();
         let node_configs =
             NodeConfig::filter_by_node_id_and_version(node_run.node_id, node_run.version)
+                .order_by(NodeConfig::fields().name().asc())
                 .exec(self)
                 .await?;
         let run_config = RunConfig::filter_by_run_id(node_run.run_id)
@@ -126,6 +132,14 @@ impl<E: Executor> JobDispatcher<Task> for E {
             rc.annotation.as_ref()
         } else {
             &HashMap::new()
+        };
+        let invalid_settings = |reason| Error::Graph {
+            graph_id: node_run.graph_id,
+            version: Some(node_run.version),
+            kind: GraphError::InvalidSettings {
+                node_id: node_run.node_id,
+                reason,
+            },
         };
         let node_config = node_configs
             .iter()
@@ -139,14 +153,30 @@ impl<E: Executor> JobDispatcher<Task> for E {
                 }
             })
             .or_else(|| node_configs.iter().find(|config| config.name.eq("default")))
-            .map(|c| c.config.clone());
+            .ok_or_else(|| invalid_settings("no matching or default configuration".into()))?;
 
+        let config = docker::flatten_legacy_resources(&node_config.config);
+        let settings = DockerSettings::deserialize(config.as_ref())
+            .map_err(|err| invalid_settings(format!("config({}) {err}", node_config.uuid)))?;
         let now = Timestamp::now();
+        let lease_ms = node_config.lease.ok_or_else(|| {
+            invalid_settings(format!("config({}) missing lease", node_config.uuid))
+        })?;
+        if lease_ms == 0 || now.checked_add(Duration::from_millis(lease_ms)).is_err() {
+            return Err(invalid_settings(format!(
+                "config({}) invalid lease of {lease_ms} ms",
+                node_config.uuid
+            )));
+        }
         Job::create()
             .uuid(Uuid::new_v4())
             .task_id(task.id)
             .status(Status::Scheduled)
-            .config(node_config.unwrap_or_default())
+            .config(node_config.config.clone())
+            .lease_ms(lease_ms)
+            .required_cpu_cores(settings.cpu_cores)
+            .required_memory_bytes(settings.memory_bytes)
+            .required_gpu_memory_bytes(settings.gpu_memory_bytes)
             .created_at(now)
             .updated_at(now)
             .exec(self)
@@ -287,9 +317,9 @@ impl<E: Executor> JobScheduler<Agent> for E {
 
     async fn schedule(
         &mut self,
-        target: &Agent,
+        _target: &Agent,
     ) -> Result<impl Iterator<Item = super::Job<Self::JobId, Self::JobData<'_>>>, Self::Err> {
-        todo!()
+        Err::<std::iter::Empty<_>, _>(Error::SchedulingUnavailable)
     }
 
     async fn succeed(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
@@ -381,6 +411,7 @@ mod tests {
             "uuid": Uuid::from_u128(1),
             "task_id": Uuid::from_u128(2),
             "status": "Scheduled",
+            "lease_ms": 30000,
             "required_cpu_cores": 1,
             "required_memory_bytes": 1024,
             "created_at": Timestamp::UNIX_EPOCH,

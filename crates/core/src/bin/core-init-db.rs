@@ -17,6 +17,11 @@ const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         "sync_mysql_models",
         include_str!("../../migrations/0003_sync_mysql_models.sql"),
     ),
+    MigrationFile::new(
+        4,
+        "job_requirements",
+        include_str!("../../migrations/0004_job_requirements.sql"),
+    ),
 ]);
 
 const INVALID_DATABASE_URL: &str = "DATABASE_URL must be a mysql:// URL with a database name of 1–64 letters, digits, underscores, or hyphens";

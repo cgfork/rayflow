@@ -129,12 +129,9 @@ pub trait ValueSignedDurationExt {
     /// Parses the value, returning `None` if it cannot represent a duration.
     fn as_signed_duration(&self) -> Option<SignedDuration>;
 
-    /// Returns the parsed duration in whole milliseconds, or `None` on a parse failure.
-    ///
-    /// The default implementation truncates fractional milliseconds and casts
-    /// the result to `u64`. Counts outside the `u64` range wrap.
+    /// Returns whole milliseconds, or `None` if parsing or unsigned conversion fails.
     fn as_millis(&self) -> Option<u64> {
-        self.as_signed_duration().map(|d| d.as_millis() as u64)
+        self.as_signed_duration()?.as_millis().try_into().ok()
     }
 }
 
@@ -145,5 +142,16 @@ impl ValueSignedDurationExt for serde_json::Value {
             .map(|d| match d {
                 FlexSignedDuration::Seconds(sd) | FlexSignedDuration::Jiff(sd) => sd,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ValueSignedDurationExt;
+    use serde_json::json;
+
+    #[test]
+    fn negative_timeouts_do_not_wrap_to_unsigned_milliseconds() {
+        assert_eq!(json!("-1s").as_millis(), None);
     }
 }

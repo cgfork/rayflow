@@ -37,6 +37,9 @@ pub enum Error {
 
     #[error("job({id}) {kind}")]
     Job { id: Uuid, kind: JobError },
+
+    #[error("core job scheduling is not implemented")]
+    SchedulingUnavailable,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,6 +48,8 @@ pub enum GraphError {
     NotFound,
     #[error("node({0}) not found")]
     NodeNotFound(Uuid),
+    #[error("node({node_id}) has invalid settings: {reason}")]
+    InvalidSettings { node_id: Uuid, reason: String },
     #[error("version overflow")]
     VersionOverflow,
 }

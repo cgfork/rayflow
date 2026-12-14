@@ -73,7 +73,9 @@ pub trait JobScheduler<T> {
 ///
 /// `T` is the task consumed by the dispatcher. The MySQL implementation
 /// resolves the node configuration using the run annotations and stores the
-/// effective configuration on the new job.
+/// effective configuration, CPU and memory requirements, optional GPU memory
+/// and positive lease duration on the new job. Invalid requirements fail
+/// dispatch before a job is inserted.
 #[allow(async_fn_in_trait)]
 pub trait JobDispatcher<T> {
     /// Error returned while preparing or recording the job.
