@@ -1,5 +1,5 @@
 //! Commands and node status transitions for a graph run.
-pub mod store;
+pub mod db;
 
 use jiff::Timestamp;
 use uuid::Uuid;

@@ -1,8 +1,8 @@
 //! Node and artifact declarations, DAG traversal, and versioned graph storage.
 pub mod cel;
+pub mod db;
 pub mod diff;
 pub mod domain;
-pub mod store;
 
 use std::{
     borrow::{Borrow, BorrowMut},

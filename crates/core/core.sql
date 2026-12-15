@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS job (
     KEY idx_job_profile_id (profile_id),
     CONSTRAINT fk_job_resource_profile FOREIGN KEY (profile_id) REFERENCES resource_profile (uuid),
     KEY idx_job_status (status),
+    KEY idx_job_scheduled_profile (status, profile_id, priority DESC, id),
     KEY idx_job_agent_id (agent_id),
     KEY idx_job_polled_at (polled_at),
     KEY idx_job_expired_at (expired_at),

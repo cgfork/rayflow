@@ -2,19 +2,32 @@ use std::{collections::HashMap, time::Duration};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-#[cfg(all(feature = "mysql", not(feature = "pg")))]
-use toasty::schema::Model;
-use toasty::{Deferred, Executor, Json};
+use toasty::{
+    Deferred, Executor, Json,
+    schema::{Load, Model},
+    stmt::{Type, Value},
+};
 use uuid::Uuid;
 
 use crate::{
+    Lock,
     errors::{Error, GraphError, JobError},
-    execution::store::{NodeRun, RunConfig, Task},
+    execution::db::{NodeRun, RunConfig, Task},
     graph::{cel, domain::DockerSettings},
     scheduler::domain,
     scheduler::{JobDispatcher, JobScheduler, domain::Agent},
     update_if,
 };
+
+#[cfg(all(feature = "mysql", not(feature = "pg")))]
+mod mysql;
+#[cfg(feature = "pg")]
+mod postgresql;
+
+#[cfg(all(feature = "mysql", not(feature = "pg")))]
+use mysql as backend;
+#[cfg(feature = "pg")]
+use postgresql as backend;
 
 /// Lifecycle of a job, independent of its node's runtime status.
 #[derive(
@@ -28,6 +41,19 @@ pub enum Status {
     Succeeded,
     Failed,
     Terminated,
+}
+
+impl Status {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::Polled => "Polled",
+            Self::Yielded => "Yielded",
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Terminated => "Terminated",
+        }
+    }
 }
 
 /// A named configuration for a node at a given version.
@@ -87,98 +113,6 @@ pub trait ResourceResolver {
         memory_bytes: u64,
         gpu_memory_bytes: u64,
     ) -> toasty::Result<Uuid>;
-}
-
-#[cfg(feature = "pg")]
-impl<E: Executor> ResourceResolver for E {
-    async fn resolve(
-        &mut self,
-        cpu_cores: u32,
-        memory_bytes: u64,
-        gpu_memory_bytes: u64,
-    ) -> toasty::Result<Uuid> {
-        // Reusing a profile only needs an indexed read.
-        let matching = ResourceProfile::filter_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
-            cpu_cores,
-            memory_bytes,
-            gpu_memory_bytes,
-        );
-        if let Some(profile) = matching.clone().first().exec(self).await? {
-            return Ok(profile.uuid);
-        }
-
-        let profile = ResourceProfile::upsert_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
-            cpu_cores,
-            memory_bytes,
-            gpu_memory_bytes,
-        )
-        .on_create(|profile| profile.uuid(Uuid::new_v4()))
-        .or_ignore()
-        .exec(self)
-        .await?;
-        match profile {
-            Some(profile) => Ok(profile.uuid),
-            None => Ok(matching.one().exec(self).await?.uuid),
-        }
-    }
-}
-
-#[cfg(all(feature = "mysql", not(feature = "pg")))]
-impl<E: Executor> ResourceResolver for E {
-    async fn resolve(
-        &mut self,
-        cpu_cores: u32,
-        memory_bytes: u64,
-        gpu_memory_bytes: u64,
-    ) -> toasty::Result<Uuid> {
-        if let Some(profile) =
-            ResourceProfile::filter_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
-                cpu_cores,
-                memory_bytes,
-                gpu_memory_bytes,
-            )
-            .first()
-            .exec(self)
-            .await?
-        {
-            return Ok(profile.uuid);
-        }
-
-        // Toasty's MySQL driver cannot upsert a secondary unique key. A concurrent
-        // dispatcher may have created the profile after our transaction's snapshot.
-        let table = self
-            .schema()
-            .table_for(ResourceProfile::id())
-            .name
-            .replace('`', "``");
-        toasty::sql::statement(format!(
-            "INSERT INTO `{table}` (uuid, cpu_cores, memory_bytes, gpu_memory_bytes) \
-             VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id"
-        ))
-        .bind(Uuid::new_v4())
-        .bind(cpu_cores)
-        .bind(memory_bytes)
-        .bind(gpu_memory_bytes)
-        .exec(self)
-        .await?;
-
-        // FOR SHARE reads the winner even under REPEATABLE READ.
-        let row = toasty::sql::query(format!(
-            "SELECT uuid FROM `{table}` WHERE cpu_cores = ? AND memory_bytes = ? \
-             AND gpu_memory_bytes = ? FOR SHARE"
-        ))
-        .bind(cpu_cores)
-        .bind(memory_bytes)
-        .bind(gpu_memory_bytes)
-        .column_types([toasty::stmt::Type::Uuid])
-        .exec(self)
-        .await?
-        .pop()
-        .ok_or_else(|| {
-            toasty::Error::from_args(format_args!("missing resource profile after upsert"))
-        })?;
-        row.into_record()[0].clone().try_into()
-    }
 }
 
 /// An execution instance created from a logical task and its effective configuration.
@@ -456,9 +390,9 @@ impl<E: Executor> JobScheduler<Agent> for E {
 
     async fn schedule(
         &mut self,
-        _target: &Agent,
+        target: &Agent,
     ) -> Result<impl Iterator<Item = super::Job<Self::JobId, Self::JobData<'_>>>, Self::Err> {
-        Err::<std::iter::Empty<_>, _>(Error::SchedulingUnavailable)
+        Ok(schedule_jobs(self, target).await?.into_iter())
     }
 
     async fn succeed(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
@@ -535,6 +469,302 @@ async fn update_job(
         .exec(executor)
         .await?;
     Ok(())
+}
+
+const MAX_CLAIMS: u64 = 64;
+
+struct Capacity {
+    cpu: u32,
+    memory: u64,
+    gpu_memory: u64,
+    devices: Vec<GpuDevice>,
+}
+
+impl Capacity {
+    fn batch_size(&self, profile: &QueuedProfile) -> u64 {
+        let mut slots = profile
+            .count
+            .min(MAX_CLAIMS)
+            .min(u64::from(self.cpu) / u64::from(profile.cpu))
+            .min(self.memory / profile.memory);
+        if let Some(gpu_slots) = self.gpu_memory.checked_div(profile.gpu_memory) {
+            slots = slots.min(gpu_slots);
+            let device_slots: u64 = self
+                .devices
+                .iter()
+                .map(|gpu| (gpu.memory_bytes / profile.gpu_memory).min(slots))
+                .fold(0, u64::saturating_add);
+            slots = slots.min(device_slots);
+        }
+        slots
+    }
+
+    fn utilization(&self, profile: &QueuedProfile, count: u64) -> f64 {
+        count as f64
+            * (f64::from(profile.cpu) / f64::from(self.cpu)
+                + profile.memory as f64 / self.memory as f64
+                + profile.gpu_memory as f64 / self.gpu_memory.max(1) as f64)
+    }
+
+    fn reserve_device(&mut self, gpu_memory: u64) -> Option<String> {
+        let device = self
+            .devices
+            .iter_mut()
+            .filter(|gpu| gpu.memory_bytes >= gpu_memory)
+            .min_by(|a, b| {
+                (a.memory_bytes, a.cdi_device.as_str())
+                    .cmp(&(b.memory_bytes, b.cdi_device.as_str()))
+            })?;
+        device.memory_bytes -= gpu_memory;
+        Some(device.cdi_device.clone())
+    }
+}
+
+struct QueuedProfile {
+    id: Uuid,
+    cpu: u32,
+    memory: u64,
+    gpu_memory: u64,
+    count: u64,
+    priority: i32,
+    oldest: u64,
+}
+
+async fn schedule_jobs(
+    db: &mut impl Executor,
+    target: &Agent,
+) -> Result<Vec<super::Job<Uuid, domain::Job>>, Error> {
+    let (cpu, memory, gpu_memory, mut devices) = target.available_resources();
+    if cpu == 0 || memory == 0 {
+        return Ok(Vec::new());
+    }
+    devices.sort_unstable_by(|a, b| {
+        a.cdi_device
+            .cmp(&b.cdi_device)
+            .then_with(|| a.memory_bytes.cmp(&b.memory_bytes))
+    });
+    devices.dedup_by(|a, b| a.cdi_device == b.cdi_device);
+    let capacity = Capacity {
+        cpu,
+        memory,
+        gpu_memory,
+        devices,
+    };
+    let mut tx = db.transaction().await?;
+    let mut assignments = Vec::new();
+    let mut profiles = queued_profiles(&mut tx)
+        .await?
+        .into_iter()
+        .filter(|profile| profile.cpu != 0 && profile.memory != 0)
+        .filter_map(|profile| {
+            let count = capacity.batch_size(&profile);
+            (count > 0).then(|| {
+                let utilization = capacity.utilization(&profile, count);
+                (profile, count, utilization)
+            })
+        })
+        .collect::<Vec<_>>();
+    profiles.sort_unstable_by(|(a, _, a_utilization), (b, _, b_utilization)| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b_utilization.total_cmp(a_utilization))
+            .then_with(|| a.oldest.cmp(&b.oldest))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    for (profile, limit, _) in profiles {
+        let jobs =
+            Lock::<Job>::lock_all(&mut tx, (profile.id, Status::Scheduled), limit as usize).await?;
+        if !jobs.is_empty() {
+            assignments = claim_jobs(&mut tx, target.id, &profile, capacity, jobs).await?;
+            break;
+        }
+    }
+    tx.commit().await?;
+    Ok(assignments)
+}
+
+async fn queued_profiles(db: &mut impl Executor) -> toasty::Result<Vec<QueuedProfile>> {
+    let jobs = table_name::<Job>(db);
+    let profiles = table_name::<ResourceProfile>(db);
+    // Toasty's query builders do not expose grouped aggregate queries.
+    toasty::sql::query(format!(
+        "SELECT p.uuid, p.cpu_cores, p.memory_bytes, p.gpu_memory_bytes, \
+         q.pending, q.priority, q.oldest \
+         FROM (SELECT profile_id, COUNT(*) AS pending, MAX(priority) AS priority, MIN(id) AS oldest \
+               FROM {jobs} WHERE status = 'Scheduled' GROUP BY profile_id) q \
+         JOIN {profiles} p ON p.uuid = q.profile_id"
+    ))
+    .column_types([Type::Uuid, Type::U32, Type::U64, Type::U64, Type::I64, Type::I32, Type::U64])
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let [id, cpu, memory, gpu_memory, count, priority, oldest] = columns(row)?;
+        Ok(QueuedProfile {
+            id: id.try_into()?,
+            cpu: cpu.try_into()?,
+            memory: memory.try_into()?,
+            gpu_memory: gpu_memory.try_into()?,
+            count: i64::try_from(count)? as u64,
+            priority: priority.try_into()?,
+            oldest: oldest.try_into()?,
+        })
+    })
+    .collect()
+}
+
+fn locking_select(db: &mut impl Executor, jobs: &str) -> String {
+    let tasks = table_name::<Task>(db);
+    let nodes = table_name::<NodeRun>(db);
+    format!(
+        "SELECT j.id, j.uuid, j.task_id, j.profile_id, j.priority, j.status, j.config, j.lease_ms, \
+         j.required_cpu_cores, j.required_memory_bytes, j.required_gpu_memory_bytes, \
+         j.assigned_gpu_cdi_device, j.agent_id, j.polled_at, j.expired_at, j.created_at, j.updated_at \
+         FROM {jobs} JOIN {tasks} t ON t.uuid = j.task_id JOIN {nodes} n ON n.id = t.node_run_id"
+    )
+}
+
+async fn load_locked_rows(
+    db: &mut impl Executor,
+    query: toasty::sql::Query,
+) -> toasty::Result<Vec<Job>> {
+    query
+        .column_types([
+            Type::U64,
+            Type::Uuid,
+            Type::Uuid,
+            Type::Uuid,
+            Type::I32,
+            Type::String,
+            Type::String,
+            Type::U64,
+            Type::U32,
+            Type::U64,
+            Type::U64,
+            Type::String,
+            Type::Uuid,
+            Type::Timestamp,
+            Type::Timestamp,
+            Type::Timestamp,
+            Type::Timestamp,
+        ])
+        .exec(db)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let mut record = row.into_record();
+            // Toasty's model loader expects entries for the deferred relations.
+            record.fields.extend([Value::Null, Value::Null]);
+            Job::load(Value::Record(record))
+        })
+        .collect()
+}
+
+async fn claim_jobs(
+    db: &mut impl Executor,
+    agent: Uuid,
+    profile: &QueuedProfile,
+    mut capacity: Capacity,
+    jobs: Vec<Job>,
+) -> Result<Vec<super::Job<Uuid, domain::Job>>, Error> {
+    let mut assignments = Vec::with_capacity(jobs.len());
+    let now =
+        Timestamp::from_microsecond(Timestamp::now().as_microsecond()).expect("current timestamp");
+    let tasks = Task::filter(
+        Task::fields()
+            .id()
+            .in_list(jobs.iter().map(|job| job.task_id).collect::<Vec<_>>()),
+    )
+    .include(Task::fields().node_run())
+    .exec(db)
+    .await?
+    .into_iter()
+    .map(|task| (task.id, task))
+    .collect::<HashMap<_, _>>();
+    for job in jobs {
+        let error = |kind| Error::Job { id: job.uuid, kind };
+        let task = tasks.get(&job.task_id).ok_or_else(|| {
+            toasty::Error::from_args(format_args!("missing task {}", job.task_id))
+        })?;
+        if task.node_run.is_unloaded() {
+            return Err(toasty::Error::from_args(format_args!(
+                "missing node run {}",
+                task.node_run_id
+            ))
+            .into());
+        }
+        let node_run = task.node_run.get();
+        let lease_ms = job.lease_ms;
+        if (
+            job.required_cpu_cores,
+            job.required_memory_bytes,
+            job.required_gpu_memory_bytes,
+        ) != (profile.cpu, profile.memory, profile.gpu_memory)
+        {
+            return Err(error(JobError::ProfileMismatch(profile.id)));
+        }
+        let assigned_gpu = if profile.gpu_memory == 0 {
+            None
+        } else {
+            Some(
+                capacity
+                    .reserve_device(profile.gpu_memory)
+                    .expect("the batch fits the advertised GPU devices"),
+            )
+        };
+        let expires = now
+            .checked_add(Duration::from_millis(lease_ms))
+            .ok()
+            .filter(|_| lease_ms != 0)
+            .ok_or_else(|| error(JobError::InvalidLease(lease_ms)))?;
+        Job::filter_by_id(job.id)
+            .update()
+            .status(Status::Polled)
+            .agent_id(Some(agent))
+            .assigned_gpu_cdi_device(assigned_gpu.clone())
+            .polled_at(Some(now))
+            .expired_at(Some(expires))
+            .updated_at(now)
+            .exec(db)
+            .await?;
+
+        assignments.push(super::Job {
+            id: job.uuid,
+            job: domain::Job {
+                id: job.uuid,
+                graph_id: task.graph_id,
+                version: node_run.version,
+                node_id: node_run.node_id,
+                task_id: task.id,
+                profile_id: job.profile_id,
+                priority: job.priority,
+                status: Status::Polled,
+                config: Some(job.config),
+                required_cpu_cores: job.required_cpu_cores,
+                required_memory_bytes: job.required_memory_bytes,
+                required_gpu_memory_bytes: job.required_gpu_memory_bytes,
+                assigned_gpu_cde_device: assigned_gpu,
+                expired_at: Some(expires),
+                created_at: job.created_at,
+                updated_at: now,
+            },
+        });
+    }
+    Ok(assignments)
+}
+
+fn table_name<M: Model>(db: &mut impl Executor) -> String {
+    let quote = backend::IDENTIFIER_QUOTE;
+    let name = &db.schema().table_for(M::id()).name;
+    let escaped = name.replace(quote, &quote.to_string().repeat(2));
+    format!("{quote}{escaped}{quote}")
+}
+
+fn columns<const N: usize>(row: toasty::stmt::Value) -> toasty::Result<[toasty::stmt::Value; N]> {
+    row.into_record().fields.try_into().map_err(|_| {
+        toasty::Error::from_args(format_args!("expected {N} columns from scheduler query"))
+    })
 }
 
 #[cfg(test)]

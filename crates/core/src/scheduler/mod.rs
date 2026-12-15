@@ -1,7 +1,7 @@
 //! Job assignments and execution outcomes reported by agents.
 //!
+pub mod db;
 pub mod domain;
-pub mod store;
 
 use std::collections::HashMap;
 
@@ -44,6 +44,12 @@ pub trait JobScheduler<T> {
     ) -> Result<HashMap<Self::JobId, Job<Self::JobId, Self::JobData<'_>>>, Self::Err>;
 
     /// Returns the jobs assigned to `target` in this scheduling pass.
+    ///
+    /// The SQL store claims up to 64 jobs from one fitting resource profile,
+    /// favoring priority, capacity utilization, then the oldest queued job.
+    /// For an `Agent` target, register and lock the agent in the calling
+    /// transaction and populate its active jobs before scheduling. Claims
+    /// made inside that transaction become visible when the caller commits it.
     ///
     /// An empty iterator means the pass produced no assignments. Consume or
     /// drop the iterator before calling another operation on the scheduler.

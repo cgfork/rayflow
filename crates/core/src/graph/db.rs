@@ -18,7 +18,7 @@ use crate::{
     ValueSignedDurationExt,
     errors::GraphError,
     pagination::{Page, PageRequest},
-    scheduler::store::NodeConfig,
+    scheduler::db::NodeConfig,
 };
 
 /// One version of a graph, including audit metadata.

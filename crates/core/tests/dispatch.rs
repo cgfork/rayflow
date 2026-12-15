@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use core::{
+    Lock,
     errors::{Error, GraphError},
-    execution::store::{NodeRun, RunConfig, Task},
+    execution::db::{NodeRun, RunConfig, Task},
     graph::{DraftGraphStore, domain::dag::DAG},
     scheduler::{
         JobDispatcher, JobScheduler,
+        db::{GpuDevice, Job, NodeConfig, ResourceProfile, Status},
         domain::Agent,
-        store::{Job, NodeConfig, Status},
     },
 };
 use jiff::Timestamp;
@@ -16,7 +17,7 @@ use toasty::Json;
 use uuid::Uuid;
 
 #[test]
-fn dispatch_pins_the_selected_resources_and_lease() {
+fn dispatch_and_schedule_with_resource_profiles() {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         return;
     };
@@ -24,7 +25,10 @@ fn dispatch_pins_the_selected_resources_and_lease() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(check_dispatch(&url))
+        .block_on(async {
+            check_dispatch(&url).await?;
+            check_claim_skips_locked_jobs(&url).await
+        })
         .unwrap();
 }
 
@@ -162,7 +166,14 @@ async fn check_dispatch(url: &str) -> Result<(), Error> {
             cpu_cores: job.required_cpu_cores,
             memory_bytes: job.required_memory_bytes,
             gpu_memory_bytes: job.required_gpu_memory_bytes,
-            gpu_devices: vec![],
+            gpu_devices: if gpu {
+                vec![GpuDevice {
+                    cdi_device: "test/gpu=0".into(),
+                    memory_bytes: job.required_gpu_memory_bytes,
+                }]
+            } else {
+                vec![]
+            },
             active_jobs: vec![],
             first_seen_at: now,
             last_seen_at: now,
@@ -170,13 +181,21 @@ async fn check_dispatch(url: &str) -> Result<(), Error> {
         Job::filter_by_task_id(next_id)
             .update()
             .priority(7)
-            .status(Status::Polled)
-            .agent_id(Some(agent.id))
-            .expired_at(Some(
-                now.checked_add(std::time::Duration::from_secs(60)).unwrap(),
-            ))
             .exec(&mut tx)
             .await?;
+        let assignments = tx.schedule(&agent).await?.collect::<Vec<_>>();
+        assert_eq!(assignments.len(), 1);
+        let assigned = &assignments[0].job;
+        assert_eq!(assigned.task_id, next_id);
+        assert_eq!(assigned.status, Status::Polled);
+        assert_eq!(assigned.config.as_ref(), Some(&job.config));
+        assert_eq!(
+            assigned.assigned_gpu_cde_device.as_deref(),
+            gpu.then_some("test/gpu=0")
+        );
+        let mut full_agent = agent.clone();
+        full_agent.active_jobs.push(assigned.clone());
+        assert!(tx.schedule(&full_agent).await?.next().is_none());
         let other = Job::filter_by_task_id(next_id)
             .include(Job::fields().profile())
             .one()
@@ -184,6 +203,12 @@ async fn check_dispatch(url: &str) -> Result<(), Error> {
             .await?;
         assert_eq!(other.priority, 7);
         assert_eq!(other.profile_id, job.profile_id);
+        assert_eq!(other.agent_id, Some(agent.id));
+        assert_eq!(other.expired_at, assigned.expired_at);
+        assert_eq!(
+            other.expired_at.unwrap().as_millisecond() - other.polled_at.unwrap().as_millisecond(),
+            job.lease_ms as i64,
+        );
         let profile = other.profile.get();
         assert_eq!(profile.uuid, job.profile_id);
         assert_eq!(profile.cpu_cores, job.required_cpu_cores);
@@ -192,6 +217,32 @@ async fn check_dispatch(url: &str) -> Result<(), Error> {
         let recovered = tx.reclaim(&agent).await?;
         assert_eq!(recovered[&other.uuid].job.profile_id, job.profile_id);
         assert_eq!(recovered[&other.uuid].job.priority, 7);
+
+        if gpu {
+            let mut split_gpu_agent = agent.clone();
+            split_gpu_agent.id = Uuid::new_v4();
+            split_gpu_agent.gpu_devices = (0..2)
+                .map(|number| GpuDevice {
+                    cdi_device: format!("test/gpu={number}"),
+                    memory_bytes: job.required_gpu_memory_bytes / 2,
+                })
+                .collect();
+            Job::filter_by_task_id(task.id)
+                .update()
+                .priority(9)
+                .exec(&mut tx)
+                .await?;
+            // Aggregate GPU memory is sufficient but neither device fits.
+            let fallback = tx.schedule(&split_gpu_agent).await?.collect::<Vec<_>>();
+            assert_eq!(fallback.len(), 1);
+            assert_eq!(fallback[0].job.required_gpu_memory_bytes, 0);
+            Job::filter_by_task_id(task.id)
+                .update()
+                .priority(0)
+                .updated_at(job.updated_at)
+                .exec(&mut tx)
+                .await?;
+        }
 
         let name = if gpu { "gpu" } else { "default" };
         let mut malformed = job.config.clone();
@@ -247,5 +298,135 @@ async fn check_dispatch(url: &str) -> Result<(), Error> {
         );
     }
     tx.rollback().await?;
+    Ok(())
+}
+
+async fn check_claim_skips_locked_jobs(url: &str) -> Result<(), Error> {
+    let mut db = toasty::Db::builder()
+        .models(core::models())
+        .connect(url)
+        .await?;
+    let now = Timestamp::now();
+    let mut seed = db.transaction().await?;
+    let graph_id = Uuid::new_v4();
+    let node_id = Uuid::new_v4();
+    let data_id = Uuid::new_v4();
+    let memory = 1_000_000_000 + u64::from(graph_id.as_u128() as u32);
+    let node = NodeRun::create()
+        .uuid(Uuid::new_v4())
+        .run_id(Uuid::new_v4())
+        .data_id(data_id)
+        .graph_id(graph_id)
+        .node_id(node_id)
+        .version(1)
+        .revision(0)
+        .status("Ready")
+        .created_at(now)
+        .updated_at(now)
+        .exec(&mut seed)
+        .await?;
+    let profile_id = Uuid::new_v4();
+    ResourceProfile::create()
+        .uuid(profile_id)
+        .cpu_cores(1)
+        .memory_bytes(memory)
+        .exec(&mut seed)
+        .await?;
+    let mut expected = Vec::new();
+    let mut tasks = Vec::new();
+    for priority in [8001, 8000, 7999] {
+        let task = Task::create()
+            .id(Uuid::new_v4())
+            .node_run_id(node.id)
+            .data_id(data_id)
+            .graph_id(graph_id)
+            .node_id(node_id)
+            .exec(&mut seed)
+            .await?;
+        let uuid = Uuid::new_v4();
+        Job::create()
+            .uuid(uuid)
+            .task_id(task.id)
+            .profile_id(profile_id)
+            .priority(priority)
+            .status(Status::Scheduled)
+            .config(json!(null))
+            .lease_ms(1000)
+            .required_cpu_cores(1)
+            .required_memory_bytes(memory)
+            .created_at(now)
+            .updated_at(now)
+            .exec(&mut seed)
+            .await?;
+        tasks.push(task.id);
+        expected.push(uuid);
+    }
+    seed.commit().await?;
+
+    let agent = Agent {
+        id: Uuid::new_v4(),
+        cpu_cores: 1,
+        memory_bytes: memory,
+        gpu_memory_bytes: 0,
+        gpu_devices: vec![],
+        active_jobs: vec![],
+        first_seen_at: now,
+        last_seen_at: now,
+    };
+    let other = Agent {
+        id: Uuid::new_v4(),
+        cpu_cores: 2,
+        memory_bytes: 2 * memory,
+        ..agent.clone()
+    };
+    let mut second = db.clone();
+    let mut first = db.transaction().await?;
+    assert!(
+        first
+            .lock_one((profile_id, Status::Polled))
+            .await?
+            .is_none()
+    );
+    let first_job = first.lock_one((profile_id, Status::Scheduled)).await?;
+    // Keep the transaction open so schedule must work around the held lock.
+    let second_ids = tokio::time::timeout(Duration::from_secs(5), async {
+        Ok::<_, Error>(
+            second
+                .schedule(&other)
+                .await?
+                .map(|job| job.id)
+                .collect::<Vec<_>>(),
+        )
+    })
+    .await;
+    first.rollback().await?;
+
+    let mut cleanup = db.transaction().await?;
+    Job::filter(Job::fields().uuid().in_list(expected.clone()))
+        .delete()
+        .exec(&mut cleanup)
+        .await?;
+    Task::filter(Task::fields().id().in_list(tasks))
+        .delete()
+        .exec(&mut cleanup)
+        .await?;
+    NodeRun::filter_by_id(node.id)
+        .delete()
+        .exec(&mut cleanup)
+        .await?;
+    ResourceProfile::filter_by_uuid(profile_id)
+        .delete()
+        .exec(&mut cleanup)
+        .await?;
+    cleanup.commit().await?;
+
+    assert_eq!(
+        first_job.map(|job| (job.uuid, job.status)),
+        Some((expected[0], Status::Scheduled))
+    );
+    assert_eq!(
+        second_ids.expect("the second agent should skip the locked row")?,
+        expected[1..]
+    );
     Ok(())
 }

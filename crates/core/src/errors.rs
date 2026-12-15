@@ -38,9 +38,6 @@ pub enum Error {
 
     #[error("job({id}) {kind}")]
     Job { id: Uuid, kind: JobError },
-
-    #[error("core job scheduling is not implemented")]
-    SchedulingUnavailable,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +74,10 @@ pub enum ExecutionError {
 pub enum JobError {
     #[error("conflict")]
     Conflict,
+    #[error("invalid lease of {0} ms")]
+    InvalidLease(u64),
+    #[error("requirements differ from resource profile {0}")]
+    ProfileMismatch(Uuid),
 }
 
 struct OptionFmt<'a, T>(&'static str, &'a Option<T>, &'static str);
