@@ -1,6 +1,8 @@
 use toasty::migration::{MigrationFile, MigrationSet};
 use url::Url;
 
+pub(super) const CURRENT_SCHEMA: &str = "DATABASE()";
+
 pub(super) const MIGRATIONS: MigrationSet = MigrationSet::new(&[
     MigrationFile::new(
         1,
@@ -16,21 +18,6 @@ pub(super) const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         3,
         "sync_mysql_models",
         include_str!("../../../../migrations/0003_sync_mysql_models.sql"),
-    ),
-    MigrationFile::new(
-        4,
-        "job_requirements",
-        include_str!("../../../../migrations/0004_job_requirements.sql"),
-    ),
-    MigrationFile::new(
-        5,
-        "resource_profile",
-        include_str!("../../../../migrations/0005_resource_profile.sql"),
-    ),
-    MigrationFile::new(
-        6,
-        "scheduled_profile_index",
-        include_str!("../../../../migrations/0006_scheduled_profile_index.sql"),
     ),
 ]);
 

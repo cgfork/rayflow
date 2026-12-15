@@ -2,6 +2,9 @@
 //!
 pub mod db;
 pub mod domain;
+mod spec;
+
+pub use spec::ResourceSpec;
 
 use std::collections::HashMap;
 
@@ -45,7 +48,7 @@ pub trait JobScheduler<T> {
 
     /// Returns the jobs assigned to `target` in this scheduling pass.
     ///
-    /// The SQL store claims up to 64 jobs from one fitting resource profile,
+    /// The SQL store claims up to 64 jobs from one group with the same priority and spec,
     /// favoring priority, capacity utilization, then the oldest queued job.
     /// For an `Agent` target, register and lock the agent in the calling
     /// transaction and populate its active jobs before scheduling. Claims
@@ -79,9 +82,10 @@ pub trait JobScheduler<T> {
 ///
 /// `T` is the task consumed by the dispatcher. The SQL implementation
 /// resolves the node configuration using the run annotations and stores the
-/// effective configuration, CPU and memory requirements, optional GPU memory
-/// and positive lease duration on the new job. Invalid requirements fail
-/// dispatch before a job is inserted.
+/// effective configuration, exact resource requirements, resource spec, and
+/// positive lease duration on the new job. The spec rounds CPU, host memory,
+/// and GPU memory up to their tiers. Invalid requirements fail dispatch before
+/// a job is inserted.
 #[allow(async_fn_in_trait)]
 pub trait JobDispatcher<T> {
     /// Error returned while preparing or recording the job.

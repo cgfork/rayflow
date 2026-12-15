@@ -24,6 +24,7 @@ pub mod graph;
 pub mod pagination;
 pub mod poll;
 pub mod scheduler;
+pub mod toastyext;
 
 /// Returns all Toasty models for a Rayflow core database.
 pub fn models() -> toasty::ModelSet {
@@ -31,21 +32,11 @@ pub fn models() -> toasty::ModelSet {
         execution::db::{NodeRun, Run, RunConfig, Task},
         graph::db::{DraftGraph, Graph},
         poll::PollOffset,
-        scheduler::db::{Instance, Job, JobResult, NodeConfig, ResourceProfile},
+        scheduler::db::{Instance, Job, JobResult, NodeConfig},
     };
 
     toasty::models!(
-        Graph,
-        DraftGraph,
-        Run,
-        RunConfig,
-        NodeRun,
-        Task,
-        NodeConfig,
-        ResourceProfile,
-        Job,
-        Instance,
-        JobResult,
+        Graph, DraftGraph, Run, RunConfig, NodeRun, Task, NodeConfig, Job, Instance, JobResult,
         PollOffset,
     )
 }

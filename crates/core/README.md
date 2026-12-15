@@ -14,7 +14,7 @@ use the following settings.
       "command": ["run"],
       "env": ["MODE=batch"],
       "timeout": "30s",
-      "cpu_cores": 2,
+      "cpu_millicores": 250,
       "memory_bytes": 1073741824
     }
   }
@@ -24,24 +24,32 @@ use the following settings.
 The image must be a nonblank string. The optional `command` and `env` fields
 are arrays of strings. The job keeps the complete JSON, including additional keys.
 
-Set `cpu_cores` and `memory_bytes` directly in `settings.config` as positive
-integers. For GPU jobs, also set `gpu_memory_bytes` to a positive integer.
-Omitting it reserves zero GPU memory.
+Set `cpu_millicores` and `memory_bytes` directly in `settings.config` as
+positive integers. Use `250` for a quarter of a CPU core. For GPU jobs, set
+`gpu_memory_bytes` to the memory required on one device. Omitting it reserves
+zero GPU memory.
 
 Dispatch copies the selected configuration, resource requirements and
 validated `node_config.lease` into the job. The lease must represent at least
 one millisecond and fit timestamp arithmetic. Dispatch leaves `expired_at` unset.
 
-Jobs with identical CPU, memory and GPU memory requirements share one
-`resource_profile`. The job's `profile_id` references `resource_profile.uuid`.
-The job also retains its numeric resource requirements. Each job has its own
-signed integer `priority`, which defaults to zero.
+Dispatch rounds each request up to the smallest fitting tier and stores the
+result as `job.spec`. CPU tiers start at `0.1c`, `0.25c`, `0.5c`, `1c`, `1.5c`,
+`2c`, `3c`, and `4c`. Host and GPU memory use the same binary tiers, starting
+at `256m`, `512m`, `1g`, `1.5g`, and `2g`. Tiers double above 64 cores or
+64 GiB. A job requesting 900 millicores, 4.5 GiB of host memory, and 15 GiB of
+GPU memory has spec `1c5g1x16gv`. A CPU-only job omits the GPU suffix.
+
+The scheduler groups scheduled jobs by priority and spec. It prefers higher
+priorities among fitting groups and locks jobs from the selected group in job
+ID order. The job's `required_*` fields retain the exact CPU, host memory, and
+GPU memory requests for active capacity accounting and GPU placement. Each job
+has a signed integer `priority` that defaults to zero.
 
 ## Database backend
 
 Core requires one database feature. MySQL is the default. Use
-`--no-default-features --features pg` for PostgreSQL. With PostgreSQL, the profile
-upsert uses Toasty's generated query. The MySQL path uses `ON DUPLICATE KEY UPDATE`.
+`--no-default-features --features pg` for PostgreSQL.
 
 Set `DATABASE_URL` to the dedicated core database and run `crates/core/init-db.sh`
 from the workspace root. The script selects the feature from the URL. MySQL
@@ -49,25 +57,5 @@ initialization can create the database. PostgreSQL initialization applies the
 schema to an existing database. PostgreSQL stores unsigned values in signed
 `BIGINT` columns and accepts values up to `i64::MAX`.
 
-## Upgrading a core MySQL database
-
-Set `DATABASE_URL` to the dedicated core MySQL database and run
-`crates/core/init-db.sh` from the workspace root. The server uses a different
-schema.
-
-Migration 4 backfills jobs using top-level resource fields from the stored
-configuration and the original node version. If MySQL reports an invalid use of
-NULL, inspect the unresolved jobs with the following query.
-
-```sql
-SELECT uuid, task_id, config FROM job WHERE lease_ms IS NULL;
-```
-
-For each unresolved job, verify its original requirements, set
-`required_cpu_cores`, `required_memory_bytes`, `required_gpu_memory_bytes` and
-`lease_ms` together, then rerun the initializer. Preserve any existing
-`expired_at`. The migration skips rows whose lease is already set.
-
-Migration 5 creates a profile for each distinct set of job requirements,
-links existing jobs to their profile UUIDs and initializes priority to zero.
-It preserves job timestamps and existing leases.
+The resource-spec schema is a breaking change. Initialize it in a fresh core
+database when moving from an earlier job schema.

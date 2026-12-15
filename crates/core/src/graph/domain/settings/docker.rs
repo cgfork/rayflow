@@ -21,7 +21,7 @@ pub struct DockerSettings {
     )]
     pub env: Option<Vec<String>>,
     #[serde(deserialize_with = "positive")]
-    pub cpu_cores: u32,
+    pub cpu_millicores: u64,
     #[serde(deserialize_with = "positive")]
     pub memory_bytes: u64,
     /// Zero when the node does not request a GPU.
@@ -84,12 +84,12 @@ mod tests {
             "image": "worker:1",
             "command": ["run", "--verbose"],
             "env": ["MODE=batch"],
-            "cpu_cores": 2,
+            "cpu_millicores": 250,
             "memory_bytes": 4096,
             "gpu_memory_bytes": 1024
         });
         let settings = DockerSettings::deserialize(&config).unwrap();
-        assert_eq!(settings.cpu_cores, 2);
+        assert_eq!(settings.cpu_millicores, 250);
         assert_eq!(settings.memory_bytes, 4096);
         assert_eq!(settings.gpu_memory_bytes, 1024);
         assert_eq!(serde_json::to_value(settings).unwrap(), config);
@@ -97,8 +97,9 @@ mod tests {
 
     #[test]
     fn cpu_only_resources_omit_gpu_memory() {
-        let config = json!({"image": "worker", "cpu_cores": 1, "memory_bytes": 1024});
+        let config = json!({"image": "worker", "cpu_millicores": u64::MAX, "memory_bytes": 1024});
         let settings = DockerSettings::deserialize(&config).unwrap();
+        assert_eq!(settings.cpu_millicores, u64::MAX);
         assert_eq!(settings.gpu_memory_bytes, 0);
         assert_eq!(serde_json::to_value(settings).unwrap(), config);
     }
@@ -107,14 +108,16 @@ mod tests {
     fn rejects_missing_zero_and_malformed_resources() {
         for mut config in [
             json!({}),
-            json!({"cpu_cores": 1}),
-            json!({"cpu_cores": 1, "resource": {"memory_bytes": 4096}}),
-            json!({"cpu_cores": 0, "memory_bytes": 1}),
-            json!({"cpu_cores": 4294967296_u64, "memory_bytes": 1}),
-            json!({"cpu_cores": 1, "memory_bytes": 0}),
-            json!({"cpu_cores": 1, "memory_bytes": -1}),
-            json!({"cpu_cores": 1, "memory_bytes": 1, "gpu_memory_bytes": 0}),
-            json!({"cpu_cores": 1, "memory_bytes": 1, "gpu_memory_bytes": "1"}),
+            json!({"cpu_millicores": 1000}),
+            json!({"cpu_millicores": 1000, "resource": {"memory_bytes": 4096}}),
+            json!({"cpu_cores": 1, "memory_bytes": 1}),
+            json!({"cpu_millicores": 0, "memory_bytes": 1}),
+            json!({"cpu_millicores": 250.5, "memory_bytes": 1}),
+            json!({"cpu_millicores": -1, "memory_bytes": 1}),
+            json!({"cpu_millicores": 1000, "memory_bytes": 0}),
+            json!({"cpu_millicores": 1000, "memory_bytes": -1}),
+            json!({"cpu_millicores": 1000, "memory_bytes": 1, "gpu_memory_bytes": 0}),
+            json!({"cpu_millicores": 1000, "memory_bytes": 1, "gpu_memory_bytes": "1"}),
         ] {
             config["image"] = json!("worker");
             assert!(DockerSettings::deserialize(&config).is_err(), "{config}");
@@ -123,7 +126,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_container_fields() {
-        let mut config = json!({"cpu_cores": 1, "memory_bytes": 1024});
+        let mut config = json!({"cpu_millicores": 1000, "memory_bytes": 1024});
         assert!(DockerSettings::deserialize(&config).is_err());
         config["image"] = json!("worker");
         assert!(DockerSettings::deserialize(&config).is_ok());

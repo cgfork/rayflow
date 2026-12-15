@@ -15,7 +15,7 @@ use crate::{
     execution::db::{NodeRun, RunConfig, Task},
     graph::{cel, domain::DockerSettings},
     scheduler::domain,
-    scheduler::{JobDispatcher, JobScheduler, domain::Agent},
+    scheduler::{JobDispatcher, JobScheduler, ResourceSpec, domain::Agent},
     update_if,
 };
 
@@ -86,35 +86,6 @@ pub struct NodeConfig {
     pub updated_by: String,
 }
 
-/// A resource combination shared by jobs with identical requirements.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, toasty::Model)]
-#[table = "resource_profile"]
-#[unique(cpu_cores, memory_bytes, gpu_memory_bytes)]
-pub struct ResourceProfile {
-    #[key]
-    #[auto]
-    pub id: u64,
-    #[unique]
-    pub uuid: Uuid,
-    pub cpu_cores: u32,
-    pub memory_bytes: u64,
-    #[default(0)]
-    #[serde(default)]
-    pub gpu_memory_bytes: u64,
-}
-
-/// Resolves a resource combination to its shared profile UUID.
-#[allow(async_fn_in_trait)]
-pub trait ResourceResolver {
-    /// Returns the existing profile or creates one for these requirements.
-    async fn resolve(
-        &mut self,
-        cpu_cores: u32,
-        memory_bytes: u64,
-        gpu_memory_bytes: u64,
-    ) -> toasty::Result<Uuid>;
-}
-
 /// An execution instance created from a logical task and its effective configuration.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "job"]
@@ -126,9 +97,9 @@ pub struct Job {
     pub uuid: Uuid,
     #[index]
     pub task_id: Uuid,
-    /// UUID of the shared resource profile captured at dispatch.
-    #[index]
-    pub profile_id: Uuid,
+    /// Canonical resource tier captured at dispatch.
+    #[column(type = varchar(64))]
+    pub spec: String,
     #[default(0)]
     #[serde(default)]
     pub priority: i32,
@@ -140,11 +111,11 @@ pub struct Job {
     pub config: serde_json::Value,
     /// Pinned lifetime for each delivery. The expiry clock starts at claim time.
     pub lease_ms: u64,
-    /// Minimum CPU capacity required to run this job.
-    pub required_cpu_cores: u32,
-    /// Minimum memory capacity required to run this job.
+    /// Exact CPU request, in millicores.
+    pub required_cpu_millicores: u64,
+    /// Exact host memory request, in bytes.
     pub required_memory_bytes: u64,
-    /// Minimum GPU memory capacity in bytes required to run this job.
+    /// Exact GPU memory request on one device, in bytes.
     #[default(0)]
     #[serde(default)]
     pub required_gpu_memory_bytes: u64,
@@ -167,12 +138,9 @@ pub struct Job {
     #[belongs_to(key = task_id, references = id)]
     #[serde(skip)]
     pub task: toasty::Deferred<Task>,
-    #[belongs_to(key = profile_id, references = uuid)]
-    #[serde(skip)]
-    pub profile: Deferred<ResourceProfile>,
 }
 
-impl<E: Executor + ResourceResolver> JobDispatcher<Task> for E {
+impl<E: Executor> JobDispatcher<Task> for E {
     type Err = Error;
 
     async fn dispatch(&mut self, mut task: Task) -> Result<(), Self::Err> {
@@ -230,21 +198,19 @@ impl<E: Executor + ResourceResolver> JobDispatcher<Task> for E {
                 node_config.uuid
             )));
         }
-        let profile_id = self
-            .resolve(
-                settings.cpu_cores,
-                settings.memory_bytes,
-                settings.gpu_memory_bytes,
-            )
-            .await?;
+        let spec = ResourceSpec::new(
+            settings.cpu_millicores,
+            settings.memory_bytes,
+            settings.gpu_memory_bytes,
+        );
         Job::create()
             .uuid(Uuid::new_v4())
             .task_id(task.id)
-            .profile_id(profile_id)
+            .spec(spec.to_string())
             .status(Status::Scheduled)
             .config(node_config.config.clone())
             .lease_ms(lease_ms)
-            .required_cpu_cores(settings.cpu_cores)
+            .required_cpu_millicores(settings.cpu_millicores)
             .required_memory_bytes(settings.memory_bytes)
             .required_gpu_memory_bytes(settings.gpu_memory_bytes)
             .created_at(now)
@@ -365,11 +331,11 @@ impl<E: Executor> JobScheduler<Agent> for E {
                 version: node_run.version,
                 node_id: node_run.node_id,
                 task_id: task.id,
-                profile_id: job.profile_id,
+                spec: job.spec,
                 priority: job.priority,
                 status: job.status,
                 config: Some(job.config),
-                required_cpu_cores: job.required_cpu_cores,
+                required_cpu_millicores: job.required_cpu_millicores,
                 required_memory_bytes: job.required_memory_bytes,
                 required_gpu_memory_bytes: job.required_gpu_memory_bytes,
                 assigned_gpu_cde_device: job.assigned_gpu_cdi_device,
@@ -474,36 +440,38 @@ async fn update_job(
 const MAX_CLAIMS: u64 = 64;
 
 struct Capacity {
-    cpu: u32,
+    cpu: u64,
     memory: u64,
     gpu_memory: u64,
     devices: Vec<GpuDevice>,
 }
 
 impl Capacity {
-    fn batch_size(&self, profile: &QueuedProfile) -> u64 {
-        let mut slots = profile
+    fn batch_size(&self, bucket: &QueuedGroup) -> u64 {
+        let gpu_memory = bucket.resources.gpu_memory_bytes();
+        let mut slots = bucket
             .count
             .min(MAX_CLAIMS)
-            .min(u64::from(self.cpu) / u64::from(profile.cpu))
-            .min(self.memory / profile.memory);
-        if let Some(gpu_slots) = self.gpu_memory.checked_div(profile.gpu_memory) {
+            .min(self.cpu / bucket.resources.cpu_millicores())
+            .min(self.memory / bucket.resources.memory_bytes());
+        if let Some(gpu_slots) = self.gpu_memory.checked_div(gpu_memory) {
             slots = slots.min(gpu_slots);
             let device_slots: u64 = self
                 .devices
                 .iter()
-                .map(|gpu| (gpu.memory_bytes / profile.gpu_memory).min(slots))
+                .map(|gpu| (gpu.memory_bytes / gpu_memory).min(slots))
                 .fold(0, u64::saturating_add);
             slots = slots.min(device_slots);
         }
         slots
     }
 
-    fn utilization(&self, profile: &QueuedProfile, count: u64) -> f64 {
+    fn utilization(&self, bucket: &QueuedGroup, count: u64) -> f64 {
+        let resources = bucket.resources;
         count as f64
-            * (f64::from(profile.cpu) / f64::from(self.cpu)
-                + profile.memory as f64 / self.memory as f64
-                + profile.gpu_memory as f64 / self.gpu_memory.max(1) as f64)
+            * (resources.cpu_millicores() as f64 / self.cpu as f64
+                + resources.memory_bytes() as f64 / self.memory as f64
+                + resources.gpu_memory_bytes() as f64 / self.gpu_memory.max(1) as f64)
     }
 
     fn reserve_device(&mut self, gpu_memory: u64) -> Option<String> {
@@ -520,11 +488,9 @@ impl Capacity {
     }
 }
 
-struct QueuedProfile {
-    id: Uuid,
-    cpu: u32,
-    memory: u64,
-    gpu_memory: u64,
+struct QueuedGroup {
+    spec: String,
+    resources: ResourceSpec,
     count: u64,
     priority: i32,
     oldest: u64,
@@ -552,31 +518,34 @@ async fn schedule_jobs(
     };
     let mut tx = db.transaction().await?;
     let mut assignments = Vec::new();
-    let mut profiles = queued_profiles(&mut tx)
+    let mut buckets = queued_groups(&mut tx)
         .await?
         .into_iter()
-        .filter(|profile| profile.cpu != 0 && profile.memory != 0)
-        .filter_map(|profile| {
-            let count = capacity.batch_size(&profile);
+        .filter_map(|bucket| {
+            let count = capacity.batch_size(&bucket);
             (count > 0).then(|| {
-                let utilization = capacity.utilization(&profile, count);
-                (profile, count, utilization)
+                let utilization = capacity.utilization(&bucket, count);
+                (bucket, count, utilization)
             })
         })
         .collect::<Vec<_>>();
-    profiles.sort_unstable_by(|(a, _, a_utilization), (b, _, b_utilization)| {
+    buckets.sort_unstable_by(|(a, _, a_utilization), (b, _, b_utilization)| {
         b.priority
             .cmp(&a.priority)
             .then_with(|| b_utilization.total_cmp(a_utilization))
             .then_with(|| a.oldest.cmp(&b.oldest))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.spec.cmp(&b.spec))
     });
 
-    for (profile, limit, _) in profiles {
-        let jobs =
-            Lock::<Job>::lock_all(&mut tx, (profile.id, Status::Scheduled), limit as usize).await?;
+    for (bucket, limit, _) in buckets {
+        let jobs = Lock::<Job>::lock_all(
+            &mut tx,
+            (bucket.priority, bucket.spec.as_str(), Status::Scheduled),
+            limit as usize,
+        )
+        .await?;
         if !jobs.is_empty() {
-            assignments = claim_jobs(&mut tx, target.id, &profile, capacity, jobs).await?;
+            assignments = claim_jobs(&mut tx, target.id, &bucket, capacity, jobs).await?;
             break;
         }
     }
@@ -584,28 +553,26 @@ async fn schedule_jobs(
     Ok(assignments)
 }
 
-async fn queued_profiles(db: &mut impl Executor) -> toasty::Result<Vec<QueuedProfile>> {
+async fn queued_groups(db: &mut impl Executor) -> toasty::Result<Vec<QueuedGroup>> {
     let jobs = table_name::<Job>(db);
-    let profiles = table_name::<ResourceProfile>(db);
     // Toasty's query builders do not expose grouped aggregate queries.
     toasty::sql::query(format!(
-        "SELECT p.uuid, p.cpu_cores, p.memory_bytes, p.gpu_memory_bytes, \
-         q.pending, q.priority, q.oldest \
-         FROM (SELECT profile_id, COUNT(*) AS pending, MAX(priority) AS priority, MIN(id) AS oldest \
-               FROM {jobs} WHERE status = 'Scheduled' GROUP BY profile_id) q \
-         JOIN {profiles} p ON p.uuid = q.profile_id"
+        "SELECT spec, priority, COUNT(*), MIN(id) \
+         FROM {jobs} WHERE status = 'Scheduled' GROUP BY spec, priority ORDER BY priority DESC"
     ))
-    .column_types([Type::Uuid, Type::U32, Type::U64, Type::U64, Type::I64, Type::I32, Type::U64])
+    .column_types([Type::String, Type::I32, Type::I64, Type::U64])
     .exec(db)
     .await?
     .into_iter()
     .map(|row| {
-        let [id, cpu, memory, gpu_memory, count, priority, oldest] = columns(row)?;
-        Ok(QueuedProfile {
-            id: id.try_into()?,
-            cpu: cpu.try_into()?,
-            memory: memory.try_into()?,
-            gpu_memory: gpu_memory.try_into()?,
+        let [spec, priority, count, oldest] = columns(row)?;
+        let spec = String::try_from(spec)?;
+        let resources = ResourceSpec::parse(&spec).ok_or_else(|| {
+            toasty::Error::from_args(format_args!("invalid job resource spec {spec:?}"))
+        })?;
+        Ok(QueuedGroup {
+            spec,
+            resources,
             count: i64::try_from(count)? as u64,
             priority: priority.try_into()?,
             oldest: oldest.try_into()?,
@@ -618,8 +585,8 @@ fn locking_select(db: &mut impl Executor, jobs: &str) -> String {
     let tasks = table_name::<Task>(db);
     let nodes = table_name::<NodeRun>(db);
     format!(
-        "SELECT j.id, j.uuid, j.task_id, j.profile_id, j.priority, j.status, j.config, j.lease_ms, \
-         j.required_cpu_cores, j.required_memory_bytes, j.required_gpu_memory_bytes, \
+        "SELECT j.id, j.uuid, j.task_id, j.spec, j.priority, j.status, j.config, j.lease_ms, \
+         j.required_cpu_millicores, j.required_memory_bytes, j.required_gpu_memory_bytes, \
          j.assigned_gpu_cdi_device, j.agent_id, j.polled_at, j.expired_at, j.created_at, j.updated_at \
          FROM {jobs} JOIN {tasks} t ON t.uuid = j.task_id JOIN {nodes} n ON n.id = t.node_run_id"
     )
@@ -634,12 +601,12 @@ async fn load_locked_rows(
             Type::U64,
             Type::Uuid,
             Type::Uuid,
-            Type::Uuid,
+            Type::String,
             Type::I32,
             Type::String,
             Type::String,
             Type::U64,
-            Type::U32,
+            Type::U64,
             Type::U64,
             Type::U64,
             Type::String,
@@ -655,7 +622,7 @@ async fn load_locked_rows(
         .map(|row| {
             let mut record = row.into_record();
             // Toasty's model loader expects entries for the deferred relations.
-            record.fields.extend([Value::Null, Value::Null]);
+            record.fields.push(Value::Null);
             Job::load(Value::Record(record))
         })
         .collect()
@@ -664,7 +631,7 @@ async fn load_locked_rows(
 async fn claim_jobs(
     db: &mut impl Executor,
     agent: Uuid,
-    profile: &QueuedProfile,
+    bucket: &QueuedGroup,
     mut capacity: Capacity,
     jobs: Vec<Job>,
 ) -> Result<Vec<super::Job<Uuid, domain::Job>>, Error> {
@@ -696,20 +663,22 @@ async fn claim_jobs(
         }
         let node_run = task.node_run.get();
         let lease_ms = job.lease_ms;
-        if (
-            job.required_cpu_cores,
-            job.required_memory_bytes,
-            job.required_gpu_memory_bytes,
-        ) != (profile.cpu, profile.memory, profile.gpu_memory)
+        if job.required_cpu_millicores == 0
+            || job.required_memory_bytes == 0
+            || ResourceSpec::new(
+                job.required_cpu_millicores,
+                job.required_memory_bytes,
+                job.required_gpu_memory_bytes,
+            ) != bucket.resources
         {
-            return Err(error(JobError::ProfileMismatch(profile.id)));
+            return Err(error(JobError::SpecMismatch(bucket.spec.clone())));
         }
-        let assigned_gpu = if profile.gpu_memory == 0 {
+        let assigned_gpu = if job.required_gpu_memory_bytes == 0 {
             None
         } else {
             Some(
                 capacity
-                    .reserve_device(profile.gpu_memory)
+                    .reserve_device(job.required_gpu_memory_bytes)
                     .expect("the batch fits the advertised GPU devices"),
             )
         };
@@ -737,11 +706,11 @@ async fn claim_jobs(
                 version: node_run.version,
                 node_id: node_run.node_id,
                 task_id: task.id,
-                profile_id: job.profile_id,
+                spec: job.spec,
                 priority: job.priority,
                 status: Status::Polled,
                 config: Some(job.config),
-                required_cpu_cores: job.required_cpu_cores,
+                required_cpu_millicores: job.required_cpu_millicores,
                 required_memory_bytes: job.required_memory_bytes,
                 required_gpu_memory_bytes: job.required_gpu_memory_bytes,
                 assigned_gpu_cde_device: assigned_gpu,
@@ -779,11 +748,11 @@ mod tests {
             "id": 1,
             "uuid": Uuid::from_u128(1),
             "task_id": Uuid::from_u128(2),
-            "profile_id": Uuid::from_u128(3),
+            "spec": "1c256m",
             "status": "Scheduled",
             "lease_ms": 30000,
-            "required_cpu_cores": 1,
-            "required_memory_bytes": 1024,
+            "required_cpu_millicores": 1000,
+            "required_memory_bytes": 268435456,
             "created_at": Timestamp::UNIX_EPOCH,
             "updated_at": Timestamp::UNIX_EPOCH,
         });

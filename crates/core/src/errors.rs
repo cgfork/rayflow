@@ -76,8 +76,8 @@ pub enum JobError {
     Conflict,
     #[error("invalid lease of {0} ms")]
     InvalidLease(u64),
-    #[error("requirements differ from resource profile {0}")]
-    ProfileMismatch(Uuid),
+    #[error("requirements fall outside resource spec {0}")]
+    SpecMismatch(String),
 }
 
 struct OptionFmt<'a, T>(&'static str, &'a Option<T>, &'static str);

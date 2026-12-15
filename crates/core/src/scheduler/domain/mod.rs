@@ -20,8 +20,8 @@ pub struct Job {
     pub node_id: Uuid,
     /// Identifier of the logical task that produced this job.
     pub task_id: Uuid,
-    /// UUID shared by jobs with the same resource requirements.
-    pub profile_id: Uuid,
+    /// Canonical resource tier shared by jobs that reserve the same resources.
+    pub spec: String,
     #[serde(default)]
     pub priority: i32,
     /// Current state in the job lifecycle.
@@ -29,8 +29,8 @@ pub struct Job {
     /// Effective node configuration, when included in the job payload.
     /// Reclaimed jobs omit it.
     pub config: Option<Value>,
-    /// Number of CPU cores the job requires.
-    pub required_cpu_cores: u32,
+    /// CPU reserved by the job, in millicores.
+    pub required_cpu_millicores: u64,
     /// Host memory the job requires, in bytes.
     pub required_memory_bytes: u64,
     /// GPU memory the job requires, in bytes.
@@ -69,12 +69,16 @@ pub struct Agent {
 impl Agent {
     /// Returns the CPU cores left after active job reservations, with a minimum of zero.
     pub fn available_cpu_cores(&self) -> u32 {
-        self.cpu_cores.saturating_sub(
-            self.active_jobs
-                .iter()
-                .map(|j| j.required_cpu_cores)
-                .sum::<u32>(),
-        )
+        (self.available_cpu_millicores() / 1000) as u32
+    }
+
+    /// Returns the CPU left after active job reservations, in millicores.
+    pub fn available_cpu_millicores(&self) -> u64 {
+        self.active_jobs
+            .iter()
+            .fold(u64::from(self.cpu_cores) * 1000, |available, job| {
+                available.saturating_sub(job.required_cpu_millicores)
+            })
     }
 
     /// Returns the host memory bytes left after active job reservations, with a minimum of zero.
@@ -127,19 +131,19 @@ impl Agent {
         })
     }
 
-    /// Returns the remaining CPU cores, host memory bytes, aggregate GPU memory
+    /// Returns the remaining CPU millicores, host memory bytes, aggregate GPU memory
     /// bytes, and per-device GPU memory budgets, in that order.
     ///
     /// Accounts for active jobs in one pass and floors each remaining budget at
     /// zero. Per-device budgets follow the advertised device order.
-    pub fn available_resources(&self) -> (u32, u64, u64, Vec<GpuDevice>) {
-        let mut cpu_cores = self.cpu_cores;
+    pub fn available_resources(&self) -> (u64, u64, u64, Vec<GpuDevice>) {
+        let mut cpu_millicores = u64::from(self.cpu_cores) * 1000;
         let mut memory_bytes = self.memory_bytes;
         let mut gpu_memory_bytes = self.gpu_memory_bytes;
         let mut reserved_by_device: HashMap<&str, u64> = HashMap::new();
 
         for job in &self.active_jobs {
-            cpu_cores = cpu_cores.saturating_sub(job.required_cpu_cores);
+            cpu_millicores = cpu_millicores.saturating_sub(job.required_cpu_millicores);
             memory_bytes = memory_bytes.saturating_sub(job.required_memory_bytes);
             gpu_memory_bytes = gpu_memory_bytes.saturating_sub(job.required_gpu_memory_bytes);
             if let Some(device) = job.assigned_gpu_cde_device.as_deref() {
@@ -162,6 +166,6 @@ impl Agent {
                 }
             })
             .collect();
-        (cpu_cores, memory_bytes, gpu_memory_bytes, gpu_devices)
+        (cpu_millicores, memory_bytes, gpu_memory_bytes, gpu_devices)
     }
 }
