@@ -9,11 +9,12 @@ use uuid::Uuid;
 #[error("limit must be 1 to 200")]
 pub struct InvalidPage;
 
-/// Error returned by the MySQL graph store.
+/// Error returned by the core stores.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Toasty(#[from] toasty::Error),
+    #[cfg(feature = "mysql")]
     #[error(transparent)]
     Event(#[from] event::Error),
     #[error(transparent)]

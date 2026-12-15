@@ -6,6 +6,12 @@
 #[cfg(doctest)]
 extern crate std as core;
 
+#[cfg(any(
+    all(feature = "mysql", feature = "pg"),
+    not(any(feature = "mysql", feature = "pg"))
+))]
+compile_error!("Enable exactly one core database feature: mysql or pg");
+
 use jiff::SignedDuration;
 use toasty::{
     Executor,
@@ -22,14 +28,24 @@ pub mod scheduler;
 /// Returns all Toasty models for a Rayflow core database.
 pub fn models() -> toasty::ModelSet {
     use crate::{
-        execution::mysql::{NodeRun, Run, RunConfig, Task},
-        graph::mysql::{DraftGraph, Graph},
+        execution::store::{NodeRun, Run, RunConfig, Task},
+        graph::store::{DraftGraph, Graph},
         poll::PollOffset,
-        scheduler::mysql::{Instance, Job, JobResult, NodeConfig},
+        scheduler::store::{Instance, Job, JobResult, NodeConfig, ResourceProfile},
     };
 
     toasty::models!(
-        Graph, DraftGraph, Run, RunConfig, NodeRun, Task, NodeConfig, Job, Instance, JobResult,
+        Graph,
+        DraftGraph,
+        Run,
+        RunConfig,
+        NodeRun,
+        Task,
+        NodeConfig,
+        ResourceProfile,
+        Job,
+        Instance,
+        JobResult,
         PollOffset,
     )
 }

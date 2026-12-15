@@ -107,10 +107,23 @@ CREATE TABLE IF NOT EXISTS node_config (
     KEY idx_node_config_node_id (node_id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'named node configurations by version';
 
+CREATE TABLE IF NOT EXISTS resource_profile (
+    id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    uuid             VARCHAR(36)     NOT NULL,
+    cpu_cores        INT UNSIGNED    NOT NULL,
+    memory_bytes     BIGINT UNSIGNED NOT NULL,
+    gpu_memory_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_resource_profile_uuid (uuid),
+    UNIQUE KEY uk_resource_profile_resources (cpu_cores, memory_bytes, gpu_memory_bytes)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'shared job resource requirements';
+
 CREATE TABLE IF NOT EXISTS job (
     id                        BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'auto increment primary key',
     uuid                      VARCHAR(36)     NOT NULL DEFAULT '' COMMENT 'job unique identifier',
     task_id                   VARCHAR(36)     NOT NULL DEFAULT '' COMMENT 'task unique identifier',
+    profile_id                VARCHAR(36)     NOT NULL COMMENT 'resource profile uuid',
+    priority                  INT             NOT NULL DEFAULT 0,
     status                    VARCHAR(16)     NOT NULL DEFAULT 'Scheduled' COMMENT 'Scheduled, Polled, Yielded, Succeeded, Failed, or Terminated',
     config                    JSON            NOT NULL DEFAULT (CAST('null' AS JSON)) COMMENT 'effective node configuration at dispatch',
     lease_ms                  BIGINT UNSIGNED NOT NULL COMMENT 'pinned lifetime per delivery in milliseconds',
@@ -125,6 +138,8 @@ CREATE TABLE IF NOT EXISTS job (
     updated_at                DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT 'last update timestamp',
     PRIMARY KEY (id),
     UNIQUE KEY uk_job_uuid (uuid),
+    KEY idx_job_profile_id (profile_id),
+    CONSTRAINT fk_job_resource_profile FOREIGN KEY (profile_id) REFERENCES resource_profile (uuid),
     KEY idx_job_status (status),
     KEY idx_job_agent_id (agent_id),
     KEY idx_job_polled_at (polled_at),

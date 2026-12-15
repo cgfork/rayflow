@@ -4,15 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["mysql"]
+mysql = ["dep:event", "toasty/mysql"]
+pg = ["toasty/postgresql"]
+
 [dependencies]
 cel-core = { workspace = true }
-event = { workspace = true }
+# Its error conversion is retained for MySQL builds. The event crate enables MySQL.
+event = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["jiff_0_2"]}
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
-toasty = { workspace = true, features = ["migration"] }
+# Declare Toasty here so core can select its driver independently of the workspace defaults.
+toasty = { version = "0.11", features = ["serde", "jiff", "migration"] }
 url = { workspace = true }
 uuid = { version = "1", features = ["v4", "serde"] }

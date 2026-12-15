@@ -1,7 +1,7 @@
 //! Job assignments and execution outcomes reported by agents.
 //!
 pub mod domain;
-pub mod mysql;
+pub mod store;
 
 use std::collections::HashMap;
 
@@ -20,7 +20,7 @@ pub struct Job<I, D> {
 /// [`reclaim`](Self::reclaim). Report an outcome using the same target identity
 /// and the [`Job::id`] returned with the assignment.
 ///
-/// The MySQL implementation identifies an agent by its UUID and accepts
+/// The SQL implementation identifies an agent by its UUID and accepts
 /// outcome reports for jobs in the `Polled` state owned by that agent.
 #[allow(async_fn_in_trait)]
 pub trait JobScheduler<T> {
@@ -71,7 +71,7 @@ pub trait JobScheduler<T> {
 
 /// Prepares a job from a logical task for later assignment by a [`JobScheduler`].
 ///
-/// `T` is the task consumed by the dispatcher. The MySQL implementation
+/// `T` is the task consumed by the dispatcher. The SQL implementation
 /// resolves the node configuration using the run annotations and stores the
 /// effective configuration, CPU and memory requirements, optional GPU memory
 /// and positive lease duration on the new job. Invalid requirements fail

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::scheduler::mysql::{GpuDevice, Status};
+use crate::scheduler::store::{GpuDevice, Status};
 
 /// A job an agent receives or tracks while executing a logical task.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -20,6 +20,10 @@ pub struct Job {
     pub node_id: Uuid,
     /// Identifier of the logical task that produced this job.
     pub task_id: Uuid,
+    /// UUID shared by jobs with the same resource requirements.
+    pub profile_id: Uuid,
+    #[serde(default)]
+    pub priority: i32,
     /// Current state in the job lifecycle.
     pub status: Status,
     /// Effective node configuration, when included in the job payload.

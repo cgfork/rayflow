@@ -1,9 +1,6 @@
 //! Docker execution fields in a node's effective configuration.
 
-use std::borrow::Cow;
-
 use serde::{Deserialize, Deserializer, Serialize, de};
-use serde_json::Value;
 
 /// Decoded after merging overrides. The dispatcher retains the original JSON
 /// for extension fields and takes the lease from the selected node config.
@@ -34,22 +31,6 @@ pub struct DockerSettings {
         skip_serializing_if = "is_zero"
     )]
     pub gpu_memory_bytes: u64,
-}
-
-/// Older published configs nested resource fields. Fill only missing keys,
-/// leaving the selected configuration intact for the job snapshot.
-pub(crate) fn flatten_legacy_resources(config: &Value) -> Cow<'_, Value> {
-    let mut flat = Cow::Borrowed(config);
-    if let Some(resource) = config.get("resource") {
-        for key in ["cpu_cores", "memory_bytes", "gpu_memory_bytes"] {
-            if config.get(key).is_none()
-                && let Some(value) = resource.get(key)
-            {
-                flat.to_mut()[key] = value.clone();
-            }
-        }
-    }
-    flat
 }
 
 fn positive<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -123,26 +104,11 @@ mod tests {
     }
 
     #[test]
-    fn flat_overrides_can_inherit_legacy_resources() {
-        let config = json!({
-            "image": "worker",
-            "resource": {"cpu_cores": 1, "memory_bytes": 4096},
-            "cpu_cores": 2,
-            "gpu_memory_bytes": 1024,
-        });
-        let flat = flatten_legacy_resources(&config);
-        let settings = DockerSettings::deserialize(flat.as_ref()).unwrap();
-        assert_eq!(settings.cpu_cores, 2);
-        assert_eq!(settings.memory_bytes, 4096);
-        assert_eq!(settings.gpu_memory_bytes, 1024);
-        assert!(config.get("memory_bytes").is_none());
-    }
-
-    #[test]
     fn rejects_missing_zero_and_malformed_resources() {
         for mut config in [
             json!({}),
             json!({"cpu_cores": 1}),
+            json!({"cpu_cores": 1, "resource": {"memory_bytes": 4096}}),
             json!({"cpu_cores": 0, "memory_bytes": 1}),
             json!({"cpu_cores": 4294967296_u64, "memory_bytes": 1}),
             json!({"cpu_cores": 1, "memory_bytes": 0}),

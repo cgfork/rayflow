@@ -2,16 +2,15 @@ use std::{collections::HashMap, time::Duration};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+#[cfg(all(feature = "mysql", not(feature = "pg")))]
+use toasty::schema::Model;
 use toasty::{Deferred, Executor, Json};
 use uuid::Uuid;
 
 use crate::{
     errors::{Error, GraphError, JobError},
-    execution::mysql::{NodeRun, RunConfig, Task},
-    graph::{
-        cel,
-        domain::{DockerSettings, docker},
-    },
+    execution::store::{NodeRun, RunConfig, Task},
+    graph::{cel, domain::DockerSettings},
     scheduler::domain,
     scheduler::{JobDispatcher, JobScheduler, domain::Agent},
     update_if,
@@ -61,6 +60,127 @@ pub struct NodeConfig {
     pub updated_by: String,
 }
 
+/// A resource combination shared by jobs with identical requirements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, toasty::Model)]
+#[table = "resource_profile"]
+#[unique(cpu_cores, memory_bytes, gpu_memory_bytes)]
+pub struct ResourceProfile {
+    #[key]
+    #[auto]
+    pub id: u64,
+    #[unique]
+    pub uuid: Uuid,
+    pub cpu_cores: u32,
+    pub memory_bytes: u64,
+    #[default(0)]
+    #[serde(default)]
+    pub gpu_memory_bytes: u64,
+}
+
+/// Resolves a resource combination to its shared profile UUID.
+#[allow(async_fn_in_trait)]
+pub trait ResourceResolver {
+    /// Returns the existing profile or creates one for these requirements.
+    async fn resolve(
+        &mut self,
+        cpu_cores: u32,
+        memory_bytes: u64,
+        gpu_memory_bytes: u64,
+    ) -> toasty::Result<Uuid>;
+}
+
+#[cfg(feature = "pg")]
+impl<E: Executor> ResourceResolver for E {
+    async fn resolve(
+        &mut self,
+        cpu_cores: u32,
+        memory_bytes: u64,
+        gpu_memory_bytes: u64,
+    ) -> toasty::Result<Uuid> {
+        // Reusing a profile only needs an indexed read.
+        let matching = ResourceProfile::filter_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
+            cpu_cores,
+            memory_bytes,
+            gpu_memory_bytes,
+        );
+        if let Some(profile) = matching.clone().first().exec(self).await? {
+            return Ok(profile.uuid);
+        }
+
+        let profile = ResourceProfile::upsert_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
+            cpu_cores,
+            memory_bytes,
+            gpu_memory_bytes,
+        )
+        .on_create(|profile| profile.uuid(Uuid::new_v4()))
+        .or_ignore()
+        .exec(self)
+        .await?;
+        match profile {
+            Some(profile) => Ok(profile.uuid),
+            None => Ok(matching.one().exec(self).await?.uuid),
+        }
+    }
+}
+
+#[cfg(all(feature = "mysql", not(feature = "pg")))]
+impl<E: Executor> ResourceResolver for E {
+    async fn resolve(
+        &mut self,
+        cpu_cores: u32,
+        memory_bytes: u64,
+        gpu_memory_bytes: u64,
+    ) -> toasty::Result<Uuid> {
+        if let Some(profile) =
+            ResourceProfile::filter_by_cpu_cores_and_memory_bytes_and_gpu_memory_bytes(
+                cpu_cores,
+                memory_bytes,
+                gpu_memory_bytes,
+            )
+            .first()
+            .exec(self)
+            .await?
+        {
+            return Ok(profile.uuid);
+        }
+
+        // Toasty's MySQL driver cannot upsert a secondary unique key. A concurrent
+        // dispatcher may have created the profile after our transaction's snapshot.
+        let table = self
+            .schema()
+            .table_for(ResourceProfile::id())
+            .name
+            .replace('`', "``");
+        toasty::sql::statement(format!(
+            "INSERT INTO `{table}` (uuid, cpu_cores, memory_bytes, gpu_memory_bytes) \
+             VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE id = id"
+        ))
+        .bind(Uuid::new_v4())
+        .bind(cpu_cores)
+        .bind(memory_bytes)
+        .bind(gpu_memory_bytes)
+        .exec(self)
+        .await?;
+
+        // FOR SHARE reads the winner even under REPEATABLE READ.
+        let row = toasty::sql::query(format!(
+            "SELECT uuid FROM `{table}` WHERE cpu_cores = ? AND memory_bytes = ? \
+             AND gpu_memory_bytes = ? FOR SHARE"
+        ))
+        .bind(cpu_cores)
+        .bind(memory_bytes)
+        .bind(gpu_memory_bytes)
+        .column_types([toasty::stmt::Type::Uuid])
+        .exec(self)
+        .await?
+        .pop()
+        .ok_or_else(|| {
+            toasty::Error::from_args(format_args!("missing resource profile after upsert"))
+        })?;
+        row.into_record()[0].clone().try_into()
+    }
+}
+
 /// An execution instance created from a logical task and its effective configuration.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, toasty::Model)]
 #[table = "job"]
@@ -72,6 +192,12 @@ pub struct Job {
     pub uuid: Uuid,
     #[index]
     pub task_id: Uuid,
+    /// UUID of the shared resource profile captured at dispatch.
+    #[index]
+    pub profile_id: Uuid,
+    #[default(0)]
+    #[serde(default)]
+    pub priority: i32,
     #[index]
     pub status: Status,
     /// Effective node configuration captured at dispatch.
@@ -94,7 +220,7 @@ pub struct Job {
     pub assigned_gpu_cdi_device: Option<String>,
     /// Agent currently holding the polling lease, if any.
     #[index]
-    #[column(type = "CHAR(36)")]
+    #[cfg_attr(not(feature = "pg"), column(type = "CHAR(36)"))]
     pub agent_id: Option<Uuid>,
     /// Most recent delivery to the agent, including redelivery.
     #[index]
@@ -107,9 +233,12 @@ pub struct Job {
     #[belongs_to(key = task_id, references = id)]
     #[serde(skip)]
     pub task: toasty::Deferred<Task>,
+    #[belongs_to(key = profile_id, references = uuid)]
+    #[serde(skip)]
+    pub profile: Deferred<ResourceProfile>,
 }
 
-impl<E: Executor> JobDispatcher<Task> for E {
+impl<E: Executor + ResourceResolver> JobDispatcher<Task> for E {
     type Err = Error;
 
     async fn dispatch(&mut self, mut task: Task) -> Result<(), Self::Err> {
@@ -155,8 +284,7 @@ impl<E: Executor> JobDispatcher<Task> for E {
             .or_else(|| node_configs.iter().find(|config| config.name.eq("default")))
             .ok_or_else(|| invalid_settings("no matching or default configuration".into()))?;
 
-        let config = docker::flatten_legacy_resources(&node_config.config);
-        let settings = DockerSettings::deserialize(config.as_ref())
+        let settings = DockerSettings::deserialize(&node_config.config)
             .map_err(|err| invalid_settings(format!("config({}) {err}", node_config.uuid)))?;
         let now = Timestamp::now();
         let lease_ms = node_config.lease.ok_or_else(|| {
@@ -168,9 +296,17 @@ impl<E: Executor> JobDispatcher<Task> for E {
                 node_config.uuid
             )));
         }
+        let profile_id = self
+            .resolve(
+                settings.cpu_cores,
+                settings.memory_bytes,
+                settings.gpu_memory_bytes,
+            )
+            .await?;
         Job::create()
             .uuid(Uuid::new_v4())
             .task_id(task.id)
+            .profile_id(profile_id)
             .status(Status::Scheduled)
             .config(node_config.config.clone())
             .lease_ms(lease_ms)
@@ -282,6 +418,7 @@ impl<E: Executor> JobScheduler<Agent> for E {
                 .eq(target.id)
                 .and(Job::fields().status().eq(Status::Polled)),
         )
+        .include(Job::fields().task())
         .exec(self)
         .await?;
         let mut reclaim_jobs = HashMap::new();
@@ -294,8 +431,10 @@ impl<E: Executor> JobScheduler<Agent> for E {
                 version: node_run.version,
                 node_id: node_run.node_id,
                 task_id: task.id,
+                profile_id: job.profile_id,
+                priority: job.priority,
                 status: job.status,
-                config: None,
+                config: Some(job.config),
                 required_cpu_cores: job.required_cpu_cores,
                 required_memory_bytes: job.required_memory_bytes,
                 required_gpu_memory_bytes: job.required_gpu_memory_bytes,
@@ -410,6 +549,7 @@ mod tests {
             "id": 1,
             "uuid": Uuid::from_u128(1),
             "task_id": Uuid::from_u128(2),
+            "profile_id": Uuid::from_u128(3),
             "status": "Scheduled",
             "lease_ms": 30000,
             "required_cpu_cores": 1,
@@ -419,6 +559,7 @@ mod tests {
         });
         let job: Job = serde_json::from_value(payload.clone()).unwrap();
         assert!(job.config.is_null());
+        assert_eq!(job.priority, 0);
 
         let config = json!({"image": "worker:1", "args": ["run"], "env": {"MODE": "batch"}});
         payload["config"] = config.clone();

@@ -6,8 +6,8 @@ if (($#)); then
         cat <<'EOF'
 Usage: ./init-db.sh
 
-Create a MySQL database for Rayflow core and apply pending Toasty migrations.
-Set DATABASE_URL to a mysql:// URL with a database name for core.
+Apply pending Toasty migrations for Rayflow core.
+Set DATABASE_URL to a mysql:// URL or an existing postgres:// or postgresql:// database.
 Use a separate database from the Rayflow server.
 EOF
         exit 0
@@ -16,11 +16,15 @@ EOF
     exit 1
 fi
 
-if [[ -z "${DATABASE_URL:-}" ]]; then
-    printf 'Set DATABASE_URL to a mysql:// URL with a database name for core.\n' >&2
-    exit 1
-fi
+case "${DATABASE_URL:-}" in
+    mysql://*) backend=mysql ;;
+    postgres://*|postgresql://*) backend=pg ;;
+    *)
+        printf 'Set DATABASE_URL to a mysql://, postgres:// or postgresql:// URL for core.\n' >&2
+        exit 1
+        ;;
+esac
 
 core_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$core_dir"
-exec cargo run -p core --bin core-init-db
+exec cargo run -p core --no-default-features --features "$backend" --bin core-init-db

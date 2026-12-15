@@ -114,6 +114,7 @@ pub struct Task {
     #[index]
     pub node_run_id: u64,
     /// Time at which the entry was created.
+    #[default(Timestamp::now())]
     pub created_at: Timestamp,
     #[belongs_to(key = node_run_id, references = id)]
     #[serde(default, skip_serializing_if = "toasty::Deferred::is_unloaded")]

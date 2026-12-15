@@ -1,8 +1,8 @@
-//! MySQL persistence for versioned graph definitions.
+//! SQL persistence for versioned graph definitions.
 //!
 //! Register [`models`] when constructing a database handle. [`Db`](toasty::Db)
 //! and [`Transaction`](toasty::Transaction) implement the graph store traits
-//! directly through [`Executor`]. The table layout matches `rayflow.sql`.
+//! directly through [`Executor`].
 //! Use one graph model set per database handle. Graph JSON uses the core
 //! [`DAG`] format.
 
@@ -18,7 +18,7 @@ use crate::{
     ValueSignedDurationExt,
     errors::GraphError,
     pagination::{Page, PageRequest},
-    scheduler::mysql::NodeConfig,
+    scheduler::store::NodeConfig,
 };
 
 /// One version of a graph, including audit metadata.

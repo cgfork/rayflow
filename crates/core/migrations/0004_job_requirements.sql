@@ -20,11 +20,10 @@ UPDATE job j
 JOIN task t ON t.uuid = j.task_id
 JOIN node_run n ON n.id = t.node_run_id
 JOIN (
-    -- Flat settings take precedence over the original nested resource fields.
     SELECT node_id, version, config, lease,
-           COALESCE(config->'$.cpu_cores', config->'$.resource.cpu_cores') AS cpu,
-           COALESCE(config->'$.memory_bytes', config->'$.resource.memory_bytes') AS ram,
-           COALESCE(config->'$.gpu_memory_bytes', config->'$.resource.gpu_memory_bytes') AS gpu
+           config->'$.cpu_cores' AS cpu,
+           config->'$.memory_bytes' AS ram,
+           config->'$.gpu_memory_bytes' AS gpu
     FROM node_config
 ) c ON c.node_id = n.node_id AND c.version = n.version AND c.config = j.config
 SET j.lease_ms = c.lease,

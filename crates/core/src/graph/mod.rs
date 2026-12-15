@@ -2,7 +2,7 @@
 pub mod cel;
 pub mod diff;
 pub mod domain;
-pub mod mysql;
+pub mod store;
 
 use std::{
     borrow::{Borrow, BorrowMut},
