@@ -40,11 +40,8 @@ at `256m`, `512m`, `1g`, `1.5g`, and `2g`. Tiers double above 64 cores or
 64 GiB. A job requesting 900 millicores, 4.5 GiB of host memory, and 15 GiB of
 GPU memory has spec `1c5g1x16gv`. A CPU-only job omits the GPU suffix.
 
-The scheduler groups scheduled jobs by priority and spec. It prefers higher
-priorities among fitting groups and locks jobs from the selected group in job
-ID order. The job's `required_*` fields retain the exact CPU, host memory, and
-GPU memory requests for active capacity accounting and GPU placement. Each job
-has a signed integer `priority` that defaults to zero.
+The job's `required_*` fields retain the exact CPU, host memory, and GPU memory
+requests. Each job has a signed integer `priority` that defaults to zero.
 
 ## Database backend
 

@@ -297,8 +297,7 @@ where
         to: Status,
     ) -> Result<Run, Error> {
         let run = Run::filter_by_data_id_and_graph_id(data_id, graph_id)
-            .one()
-            .exec(self)
+            .get(self)
             .await
             .map_err(|error| {
                 if error.is_record_not_found() {
@@ -313,8 +312,7 @@ where
             })?;
         let node_run =
             NodeRun::filter_by_run_id_and_node_id_and_revision(run.uuid, node_id, run.revision)
-                .one()
-                .exec(self)
+                .get(self)
                 .await
                 .map_err(|error| {
                     if error.is_record_not_found() {

@@ -48,8 +48,6 @@ pub trait JobScheduler<T> {
 
     /// Returns the jobs assigned to `target` in this scheduling pass.
     ///
-    /// The SQL store claims up to 64 jobs from one group with the same priority and spec,
-    /// favoring priority, capacity utilization, then the oldest queued job.
     /// For an `Agent` target, register and lock the agent in the calling
     /// transaction and populate its active jobs before scheduling. Claims
     /// made inside that transaction become visible when the caller commits it.

@@ -12,7 +12,7 @@ extern crate std as core;
 ))]
 compile_error!("Enable exactly one core database feature: mysql or pg");
 
-use jiff::SignedDuration;
+use jiff_0_2::SignedDuration;
 use toasty::{
     Executor,
     stmt::{Expr, IntoStatement},
@@ -150,32 +150,6 @@ impl ValueSignedDurationExt for serde_json::Value {
                 FlexSignedDuration::Seconds(sd) | FlexSignedDuration::Jiff(sd) => sd,
             })
     }
-}
-
-#[allow(async_fn_in_trait)]
-pub trait Upsert<T> {
-    type Key<'a>
-    where
-        Self: 'a;
-    type Value<'a>
-    where
-        Self: 'a;
-    async fn upsert(&mut self, key: Self::Key<'_>, value: Self::Value<'_>) -> toasty::Result<T>;
-}
-
-/// Locks records for the lifetime of the caller's transaction.
-#[allow(async_fn_in_trait)]
-pub trait Lock<T> {
-    type Key<'a>
-    where
-        Self: 'a;
-    /// Locks and returns the first available matching record.
-    async fn lock_one<'a>(&'a mut self, key: Self::Key<'a>) -> toasty::Result<Option<T>> {
-        Ok(self.lock_all(key, 1).await?.into_iter().next())
-    }
-    /// Locks and returns up to `limit` matching records.
-    async fn lock_all<'a>(&'a mut self, key: Self::Key<'a>, limit: usize)
-    -> toasty::Result<Vec<T>>;
 }
 
 #[cfg(test)]

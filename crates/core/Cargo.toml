@@ -6,20 +6,20 @@ license.workspace = true
 
 [features]
 default = ["mysql"]
-mysql = ["dep:event", "toasty/mysql"]
+mysql = ["toasty/mysql"]
 pg = ["toasty/postgresql"]
 
 [dependencies]
 cel-core = { workspace = true }
-# Its error conversion is retained for MySQL builds. The event crate enables MySQL.
-event = { workspace = true, optional = true }
-jiff = { workspace = true, features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
+# serde_with's signed-duration adapters use Jiff 0.2.
+jiff_0_2 = { package = "jiff", version = "0.2", features = ["serde"] }
 serde = { workspace=true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_with = { workspace = true, features = ["jiff_0_2"]}
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
 # Declare Toasty here so core can select its driver independently of the workspace defaults.
-toasty = { workspace=true, features = ["serde", "jiff", "migration"] }
+toasty = { version = "0.12", features = ["serde", "jiff", "migration"] }
 url = { workspace = true }
 uuid = { workspace=true, features = ["v4", "serde"] }

@@ -14,9 +14,6 @@ pub struct InvalidPage;
 pub enum Error {
     #[error(transparent)]
     Toasty(#[from] toasty::Error),
-    #[cfg(feature = "mysql")]
-    #[error(transparent)]
-    Event(#[from] event::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error("graph({graph_id}{}) {kind}", fmt_version(.version))]
