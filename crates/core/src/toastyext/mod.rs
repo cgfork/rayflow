@@ -1,5 +1,7 @@
 //! Extensions for Toasty executors.
 
+pub mod util;
+
 use toasty::{
     Executor, Result, codegen_support::core::stmt::Lock, schema::Load, stmt::IntoStatement,
 };

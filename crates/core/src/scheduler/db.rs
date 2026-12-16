@@ -2,16 +2,18 @@ use std::{collections::HashMap, time::Duration};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use toasty::{Deferred, Executor, Json};
+use toasty::{Deferred, Executor, Json, stmt::Type};
 use uuid::Uuid;
 
 use crate::{
     errors::{Error, GraphError, JobError},
     execution::db::{NodeRun, RunConfig, Task},
     graph::{cel, domain::DockerSettings},
-    scheduler::domain,
-    scheduler::{JobDispatcher, JobScheduler, ResourceSpec, domain::Agent},
-    update_if,
+    scheduler::{
+        JobDispatcher, JobScheduler, ResourceSpec,
+        domain::{self, Agent},
+    },
+    toastyext::util::{columns, table_name, update_if},
 };
 
 /// Lifecycle of a job, independent of its node's runtime status.
@@ -328,9 +330,239 @@ impl<E: Executor> JobScheduler<Agent> for E {
 
     async fn schedule(
         &mut self,
-        _target: &Agent,
+        target: &Agent,
     ) -> Result<impl Iterator<Item = super::Job<Self::JobId, Self::JobData<'_>>>, Self::Err> {
-        Err::<std::iter::Empty<_>, _>(toasty::Error::unsupported_feature("job scheduling").into())
+        const MAX_CLAIMS: u64 = 64;
+
+        let (cpu_millicores, memory_bytes, gpu_memory_bytes, mut devices) =
+            target.available_resources();
+        if cpu_millicores == 0 || memory_bytes == 0 {
+            return Ok(Vec::new().into_iter());
+        }
+        devices.sort_unstable_by(|a, b| {
+            a.cdi_device
+                .cmp(&b.cdi_device)
+                .then_with(|| a.memory_bytes.cmp(&b.memory_bytes))
+        });
+        devices.dedup_by(|a, b| a.cdi_device == b.cdi_device);
+        let job_table_name = table_name::<Job>(self);
+        let mut tx = self.transaction().await?;
+        // Toasty does not expose grouped aggregates or SKIP LOCKED on typed queries.
+        let specs = toasty::sql::query(format!(
+            "SELECT spec, priority, COUNT(*), MIN(id) \
+             FROM {job_table_name} WHERE status = 'Scheduled' GROUP BY spec, priority ORDER BY priority DESC"
+        ))
+        .column_types([Type::String, Type::I32, Type::I64, Type::U64])
+        .exec(&mut tx)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let [spec, priority, count, oldest] = columns(row)?;
+            let spec = String::try_from(spec)?;
+            let resources = ResourceSpec::parse(&spec).ok_or_else(|| {
+                toasty::Error::from_args(format_args!("invalid job resource spec {spec:?}"))
+            })?;
+            Ok((
+                spec,
+                resources,
+                i64::try_from(count)? as u64,
+                i32::try_from(priority)?,
+                u64::try_from(oldest)?,
+            ))
+        })
+        .collect::<toasty::Result<Vec<_>>>()?;
+
+        let mut candidates = Vec::new();
+        for (spec, resources, count, priority, oldest) in specs {
+            let cpu = resources.cpu_millicores();
+            let memory = resources.memory_bytes();
+            let gpu = resources.gpu_memory_bytes();
+            let mut limit = count
+                .min(MAX_CLAIMS)
+                .min(cpu_millicores / cpu)
+                .min(memory_bytes / memory);
+            if let Some(gpu_slots) = gpu_memory_bytes.checked_div(gpu) {
+                let device_slots = devices
+                    .iter()
+                    .map(|device| device.memory_bytes / gpu)
+                    .fold(0, u64::saturating_add);
+                limit = limit.min(gpu_slots).min(device_slots);
+            }
+            if limit > 0 {
+                let utilization = limit as f64
+                    * (cpu as f64 / cpu_millicores as f64
+                        + memory as f64 / memory_bytes as f64
+                        + gpu as f64 / gpu_memory_bytes.max(1) as f64);
+                candidates.push((priority, utilization, oldest, spec, resources, limit));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+
+        let mut assignments = Vec::new();
+        for (priority, _, _, spec, resources, limit) in candidates {
+            #[cfg(feature = "mysql")]
+            let ids = {
+                // In MySQL's default isolation, use the queue index for discovery and
+                // lock by primary key so range locks do not block other agents' claims.
+                let fields = Job::fields();
+                let candidates = Job::filter(
+                    fields
+                        .status()
+                        .eq(Status::Scheduled)
+                        .and(fields.spec().eq(spec.as_str()))
+                        .and(fields.priority().eq(priority)),
+                )
+                .order_by(fields.id().asc())
+                .limit(MAX_CLAIMS as usize)
+                .select(fields.id())
+                .exec(&mut tx)
+                .await?;
+                let mut ids = Vec::new();
+                let mut remaining = candidates.as_slice();
+                while !remaining.is_empty() && ids.len() < limit as usize {
+                    let size = remaining.len().min(limit as usize - ids.len());
+                    let (batch, rest) = remaining.split_at(size);
+                    remaining = rest;
+                    let placeholders = vec!["?"; size].join(", ");
+                    let mut query = toasty::sql::query(format!(
+                        "SELECT id FROM {job_table_name} FORCE INDEX (PRIMARY) \
+                         WHERE status = 'Scheduled' AND spec = ? AND priority = ? \
+                         AND id IN ({placeholders}) ORDER BY id FOR UPDATE SKIP LOCKED"
+                    ))
+                    .bind(spec.as_str())
+                    .bind(priority);
+                    for id in batch {
+                        query = query.bind(*id);
+                    }
+                    for row in query.column_types([Type::U64]).exec(&mut tx).await? {
+                        let [id] = columns(row)?;
+                        ids.push(u64::try_from(id)?);
+                    }
+                }
+                ids
+            };
+            #[cfg(all(feature = "pg", not(feature = "mysql")))]
+            let ids = toasty::sql::query(format!(
+                "SELECT id FROM {job_table_name} WHERE status = 'Scheduled' \
+                 AND spec = $1 AND priority = $2 ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED"
+            ))
+            .bind(spec.as_str())
+            .bind(priority)
+            .bind(limit)
+            .column_types([Type::U64])
+            .exec(&mut tx)
+            .await?
+            .into_iter()
+            .map(|row| {
+                let [id] = columns(row)?;
+                id.try_into()
+            })
+            .collect::<toasty::Result<Vec<u64>>>()?;
+            if ids.is_empty() {
+                continue;
+            }
+
+            let jobs = Job::filter(Job::fields().id().in_list(ids))
+                .order_by(Job::fields().id().asc())
+                .exec(&mut tx)
+                .await?;
+            let tasks: HashMap<_, _> = Task::filter(
+                Task::fields()
+                    .id()
+                    .in_list(jobs.iter().map(|job| job.task_id).collect::<Vec<_>>()),
+            )
+            .include(Task::fields().node_run())
+            .exec(&mut tx)
+            .await?
+            .into_iter()
+            .map(|task| (task.id, task))
+            .collect();
+
+            let now = Timestamp::from_microsecond(Timestamp::now().as_microsecond())
+                .expect("current timestamp fits at microsecond precision");
+            for job in jobs {
+                let error = |kind| Error::Job { id: job.uuid, kind };
+                let task = tasks.get(&job.task_id).ok_or_else(|| {
+                    toasty::Error::from_args(format_args!("missing task {}", job.task_id))
+                })?;
+                if task.node_run.is_unloaded() {
+                    return Err(toasty::Error::from_args(format_args!(
+                        "missing node run {}",
+                        task.node_run_id
+                    ))
+                    .into());
+                }
+                let node_run = task.node_run.get();
+                let gpu = job.required_gpu_memory_bytes;
+                if job.required_cpu_millicores == 0
+                    || job.required_memory_bytes == 0
+                    || ResourceSpec::new(
+                        job.required_cpu_millicores,
+                        job.required_memory_bytes,
+                        gpu,
+                    ) != resources
+                {
+                    return Err(error(JobError::SpecMismatch(spec.clone())));
+                }
+                let assigned_gpu = if gpu == 0 {
+                    None
+                } else {
+                    // The device list is in CDI name order for equal-memory ties.
+                    let device = devices
+                        .iter_mut()
+                        .filter(|device| device.memory_bytes >= gpu)
+                        .min_by_key(|device| device.memory_bytes)
+                        .ok_or_else(|| error(JobError::Conflict))?;
+                    device.memory_bytes -= gpu;
+                    Some(device.cdi_device.clone())
+                };
+                let expired_at = now
+                    .checked_add(Duration::from_millis(job.lease_ms))
+                    .ok()
+                    .filter(|_| job.lease_ms != 0)
+                    .ok_or_else(|| error(JobError::InvalidLease(job.lease_ms)))?;
+                Job::filter_by_id(job.id)
+                    .update()
+                    .status(Status::Polled)
+                    .agent_id(Some(target.id))
+                    .assigned_gpu_cdi_device(assigned_gpu.clone())
+                    .polled_at(Some(now))
+                    .expired_at(Some(expired_at))
+                    .updated_at(now)
+                    .exec(&mut tx)
+                    .await?;
+                assignments.push(super::Job {
+                    id: job.uuid,
+                    job: domain::Job {
+                        id: job.uuid,
+                        graph_id: task.graph_id,
+                        version: node_run.version,
+                        node_id: node_run.node_id,
+                        task_id: task.id,
+                        spec: job.spec,
+                        priority: job.priority,
+                        status: Status::Polled,
+                        config: Some(job.config),
+                        required_cpu_millicores: job.required_cpu_millicores,
+                        required_memory_bytes: job.required_memory_bytes,
+                        required_gpu_memory_bytes: gpu,
+                        assigned_gpu_cde_device: assigned_gpu,
+                        expired_at: Some(expired_at),
+                        created_at: job.created_at,
+                        updated_at: now,
+                    },
+                });
+            }
+            break;
+        }
+
+        tx.commit().await?;
+        Ok(assignments.into_iter())
     }
 
     async fn succeed(&mut self, job_id: Self::JobId, target: &Agent) -> Result<(), Self::Err> {
@@ -350,7 +582,7 @@ impl<E: Executor> JobScheduler<Agent> for E {
             job_id,
             target.id,
             Status::Succeeded,
-            TaskAction::Succeed,
+            TaskAction::Cancel,
         )
         .await
     }

@@ -13,7 +13,8 @@ use crate::{
     },
     execution::Status,
     graph::{ForkPoint, Graph, GraphStore},
-    poll, update_if,
+    poll,
+    toastyext::util::update_if,
 };
 
 /// A run of a graph version for a `(data_id, graph_id)`.
