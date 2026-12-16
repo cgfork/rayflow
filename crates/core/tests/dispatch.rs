@@ -10,6 +10,7 @@ use core::{
         db::{GpuDevice, Job, NodeConfig, Status},
         domain::Agent,
     },
+    toastyext::SelectForUpdateExt,
 };
 use jiff::Timestamp;
 use serde_json::json;
@@ -407,8 +408,9 @@ async fn check_claim_skips_locked_jobs(url: &str) -> Result<(), Error> {
             .await?
             .is_none()
     );
-    let first_job = first
-        .lock_one((high_priority, spec, Status::Scheduled))
+    let executor: &mut dyn toasty::Executor = &mut first;
+    let first_job = executor
+        .select_for_update(Job::filter_by_uuid(expected[0]).first())
         .await?;
     // Hold the oldest job lock through both scheduling passes.
     let batches = tokio::time::timeout(Duration::from_secs(5), async {
