@@ -9,22 +9,22 @@ use catalog::{
     path::validate_relative_path,
 };
 use futures_util::StreamExt;
-use graph::{Graph, GraphStore, types::DAG};
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
-use runtime::command::NodeRun;
-use scheduler::Job;
+use rayflow_core::graph::{Graph, GraphStore, domain::dag::DAG};
+use rayflow_core::scheduler::db::Job;
 use sha2::{Digest, Sha256};
 use toasty::{Executor, Transaction, schema::Model};
 use uuid::Uuid;
 
 use super::{App, AppError, Page, PageQuery};
-use crate::{
-    api::asset::{
+use crate::config::StorageConfig;
+use rayflow_api::{
+    asset::{
         AssetDescriptor, AssetTransfer, ImportAssetRequest, PrepareAssetRequest,
         PrepareAssetResponse, PresignJobAssetRequest, PublishedAsset,
     },
-    config::StorageConfig,
+    run::Transfer,
 };
 
 // Single-request S3 copy supports objects up to five gigabytes.
@@ -579,11 +579,7 @@ impl<S> App<S> {
             .await?
             .ok_or(AppError::JobNotFound(job_id))?;
         Self::validate_job_claim(&job, agent_id)?;
-        let node_run = NodeRun::filter_by_uuid(job.node_run_id)
-            .first()
-            .exec(&mut db)
-            .await?
-            .ok_or(AppError::NodeRunNotFound(job.node_run_id))?;
+        let node_run = super::job::job_source(&job, &mut db).await?;
         let graph = self
             .read_graph(node_run.graph_id, Some(node_run.version))
             .await?;
@@ -594,7 +590,7 @@ impl<S> App<S> {
             .data
             .assets
             .iter()
-            .find(|asset| asset.file_name == filename)
+            .find(|asset| asset.asset_name == filename)
             .ok_or(AppError::ArtifactNotFound(filename))?;
         let asset = load_asset(&mut db, reference.asset_id).await?;
         let catalog = published_catalog(&mut db, &asset).await?;
@@ -968,9 +964,11 @@ impl<S> App<S> {
         Ok(AssetTransfer {
             asset_id: asset.uuid,
             sha256: digest_string(&asset.sha256),
-            catalog,
-            presigned,
-            multipart: config.multipart_enabled && storage.supports_multipart(),
+            transfer: Transfer {
+                catalog,
+                presigned,
+                multipart: config.multipart_enabled && storage.supports_multipart(),
+            },
         })
     }
 }

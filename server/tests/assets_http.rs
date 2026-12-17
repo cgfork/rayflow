@@ -20,10 +20,12 @@ use catalog::{
     CatalogOptionalData, CatalogSystem,
     model::{Asset, AssetPromotion, Catalog},
 };
-use graph::types::{AssetRef, DAG, Node, NodeSettings, Resource};
 use jiff::Timestamp;
-use runtime::backend::Backend;
-use scheduler::{Actuator, Job, actuator::Status};
+use rayflow_core::graph::{
+    Asset as AssetRef,
+    domain::{dag::DAG, node::Node, settings::NodeSettings},
+};
+use rayflow_core::scheduler::db::{Job, Status};
 use serde_json::{Value, json};
 use server::{App, Config, config::StorageConfig, router};
 use sha2::{Digest, Sha256};
@@ -191,25 +193,21 @@ fn graph(asset_id: Uuid) -> DAG {
     DAG {
         id: Uuid::new_v4(),
         name: "asset workflow".into(),
-        node_count: 1,
         nodes: vec![Node {
             id: Uuid::new_v4(),
             name: "run".into(),
             node_type: "docker".into(),
             settings: NodeSettings {
-                config: json!({"image":"rayflow-runlua:local", "command":["/data/assets/script.lua"]}),
-                resource: Resource {
-                    cpu_cores: 1,
-                    memory_bytes: 1024,
-                    gpu_memory_bytes: None,
-                },
-                timeout: Duration::from_secs(60),
+                config: json!({
+                    "image": "rayflow-runlua:local", "command": ["/data/assets/script.lua"],
+                    "cpu_millicores": 1000, "memory_bytes": 1024, "timeout": "60s",
+                }),
                 ..Default::default()
             },
             inputs: vec![],
             outputs: vec![],
             assets: vec![AssetRef {
-                file_name: "script.lua".into(),
+                asset_name: "script.lua".into(),
                 asset_id,
             }],
         }],
@@ -427,7 +425,13 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
             json!(asset_id)
         );
 
-        let mut actuator = Actuator::new(Backend::new(db.clone(), db.clone()), 64);
+        let election = coordinator::mysql::MySqlLeaderElection::new(
+            db.clone(),
+            "assets-test",
+            "pilot",
+            Duration::from_secs(30),
+        );
+        let mut pilot = pilot::Pilot::new(election, db.clone(), 64, Duration::from_millis(1));
         post(
             &app,
             "/runs/start",
@@ -435,7 +439,7 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
             StatusCode::ACCEPTED,
         )
         .await;
-        assert_eq!(actuator.tick().await.unwrap().tasks, 1);
+        assert_eq!(pilot.step().await.unwrap().tasks, 1);
         let job = Job::all().first().exec(&mut db).await.unwrap().unwrap();
         let owner = Uuid::new_v4();
         let now = Timestamp::now();
@@ -669,13 +673,15 @@ async fn publication_failure_keeps_the_copy_durable_for_cleanup() {
         let browser = reqwest::Client::builder().no_proxy().build().unwrap();
         upload(&browser, &pending, BYTES).await;
 
-        toasty::sql::statement(
+        use toasty::migration::{MigrationFile, MigrationSet};
+
+        const FAIL_PUBLISH: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+            10_001,
+            "fail_asset_publish",
             "CREATE TRIGGER fail_asset_publish BEFORE INSERT ON catalog FOR EACH ROW \
              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture publication failure'",
-        )
-        .exec(&mut db)
-        .await
-        .unwrap();
+        )]);
+        FAIL_PUBLISH.apply(&db).await.unwrap();
         post(
             &app,
             &commit,
@@ -687,10 +693,12 @@ async fn publication_failure_keeps_the_copy_durable_for_cleanup() {
             db.get_catalog(staging.uuid).await.unwrap(),
             Some(staging.clone())
         );
-        toasty::sql::statement("DROP TRIGGER fail_asset_publish")
-            .exec(&mut db)
-            .await
-            .unwrap();
+        const RESTORE_PUBLISH: MigrationSet = MigrationSet::new(&[MigrationFile::new(
+            10_002,
+            "restore_asset_publish",
+            "DROP TRIGGER fail_asset_publish",
+        )]);
+        RESTORE_PUBLISH.apply(&db).await.unwrap();
 
         let orphan = AssetPromotion::all()
             .first()

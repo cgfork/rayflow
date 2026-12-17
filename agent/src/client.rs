@@ -1,7 +1,22 @@
 use catalog::model::Catalog;
-use graph::GraphStore;
-use graph::types::DAG;
-use scheduler::{GpuChoice, GpuDevice, GpuOffers, Job, JobArtifactName, ResourceCapacity};
+use rayflow_api::{
+    ErrorBody, PageQuery,
+    asset::{AssetTransfer, PresignJobAssetRequest},
+    graph::{ListGraphsQuery, ReadGraphQuery},
+    job::{
+        CommitJobArtifactRequest, CommitJobArtifactResponse, CommitOutputRequest,
+        CommitOutputResponse, CreateMultipartOutputRequest, JobActionRequest, JobArtifactName,
+        MultipartOutputContext, PrepareJobArtifactRequest, PrepareOutputRequest,
+        PresignInputRequest, SessionMultipartOutputRequest, UploadMultipartOutputRequest,
+    },
+};
+pub use rayflow_api::{
+    job::{PollJobsRequest as PollRequest, PollJobsResponse as PollResponse},
+    run::Transfer,
+};
+use rayflow_core::graph::GraphStore;
+use rayflow_core::graph::domain::dag::DAG;
+use rayflow_core::pagination::{Page, PageRequest};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -13,89 +28,18 @@ pub struct Client {
     settings: Settings,
 }
 
-/// Storage metadata and authorization returned by the job artifact API.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Transfer {
-    pub catalog: Catalog,
-    pub presigned: catalog::PresignedUrl,
-    #[serde(default)]
-    pub multipart: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct AssetTransfer {
-    pub asset_id: Uuid,
-    pub sha256: String,
-    #[serde(flatten)]
-    pub transfer: Transfer,
-}
-
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum JobArtifactCommitAcknowledgment {
-    Committed {
-        catalog_uuid: Uuid,
-        catalog: Catalog,
-    },
+    Committed(CommitJobArtifactResponse),
     Legacy(Uuid),
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum OutputCommitAcknowledgment {
-    Committed {
-        #[serde(rename = "file_uuid")]
-        _file_uuid: Uuid,
-        catalog: Catalog,
-    },
-    // Older servers return the published file UUID.
+    Committed(CommitOutputResponse),
     Legacy(Uuid),
-}
-
-#[derive(Serialize)]
-struct MultipartPresignRequest<'a> {
-    job_id: Uuid,
-    agent_id: Uuid,
-    filename: &'a str,
-    catalog_uuid: Uuid,
-    upload_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    part_number: Option<u32>,
-}
-
-#[derive(Serialize)]
-pub struct PollRequest {
-    pub agent_id: Uuid,
-    pub batch: usize,
-    pub resources: ResourceCapacity,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub gpu_devices: Vec<GpuDevice>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub gpu_choices: Vec<GpuChoice>,
-    pub active_jobs: Vec<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wait_ms: Option<u64>,
-}
-
-impl PollRequest {
-    pub(crate) fn from_settings(settings: &Settings, active_jobs: Vec<Uuid>) -> Self {
-        Self {
-            agent_id: settings.id,
-            batch: settings.batch,
-            resources: settings.resources,
-            gpu_devices: settings.gpu_devices.clone(),
-            gpu_choices: Vec::new(),
-            active_jobs,
-            wait_ms: None,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-pub struct PollResponse {
-    pub jobs: Vec<Job>,
-    #[serde(default)]
-    pub gpu_offers: Option<GpuOffers>,
 }
 
 impl Client {
@@ -112,9 +56,12 @@ impl Client {
         let response = self
             .http
             .post(format!("{}/job/result/prepare", self.base_url()))
-            .json(&serde_json::json!({
-                "job_id": job_id, "agent_id": agent_id, "filename": filename, "size": size,
-            }))
+            .json(&PrepareJobArtifactRequest {
+                job_id,
+                agent_id,
+                filename,
+                size,
+            })
             .send()
             .await?;
         if let Err(error) = response.error_for_status_ref() {
@@ -124,13 +71,13 @@ impl Client {
             if matches!(
                 status,
                 StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
-            ) && let Ok(body) = response.json::<serde_json::Value>().await
+            ) && let Ok(body) = response.json::<ErrorBody>().await
             {
-                match (status, body["error_code"].as_str()) {
-                    (StatusCode::SERVICE_UNAVAILABLE, Some("RAYFLOW_STORAGE_UNAVAILABLE")) => {
+                match (status, body.error_code.as_str()) {
+                    (StatusCode::SERVICE_UNAVAILABLE, "RAYFLOW_STORAGE_UNAVAILABLE") => {
                         return Ok(None);
                     }
-                    (StatusCode::CONFLICT, Some("RAYFLOW_JOB_RESULT_OWNER_UNKNOWN")) => {
+                    (StatusCode::CONFLICT, "RAYFLOW_JOB_RESULT_OWNER_UNKNOWN") => {
                         return Err(Error::ClaimLost(job_id));
                     }
                     _ => {}
@@ -152,17 +99,19 @@ impl Client {
         let response = self
             .http
             .post(format!("{}/job/result/commit", self.base_url()))
-            .json(&serde_json::json!({
-                "job_id": job_id, "agent_id": agent_id, "filename": filename,
-                "catalog_uuid": catalog_uuid,
-            }))
+            .json(&CommitJobArtifactRequest {
+                job_id,
+                agent_id,
+                filename,
+                catalog_uuid,
+            })
             .send()
             .await?;
         match successful_response(response)?.json().await? {
-            JobArtifactCommitAcknowledgment::Committed {
+            JobArtifactCommitAcknowledgment::Committed(CommitJobArtifactResponse {
                 catalog_uuid: acknowledged,
                 catalog,
-            } => {
+            }) => {
                 verify_catalog_uuid(catalog_uuid, acknowledged)?;
                 verify_committed_catalog(catalog_uuid, &catalog)
             }
@@ -181,7 +130,13 @@ impl Client {
         size: u64,
         format: &str,
     ) -> Result<Transfer, Error> {
-        let body = serde_json::json!({"job_id": job_id, "agent_id": agent_id, "filename": filename, "size": size, "format": format});
+        let body = PrepareOutputRequest {
+            job_id,
+            agent_id,
+            filename: filename.into(),
+            size: Some(size),
+            format: Some(format.into()),
+        };
         let response = self
             .http
             .post(format!("{}/job/output/prepare", self.base_url()))
@@ -200,7 +155,12 @@ impl Client {
         filename: &str,
         catalog_uuid: Uuid,
     ) -> Result<(), Error> {
-        let body = serde_json::json!({"job_id": job_id, "agent_id": agent_id, "filename": filename, "catalog_uuid": catalog_uuid});
+        let body = CommitOutputRequest {
+            job_id,
+            agent_id,
+            filename: filename.into(),
+            catalog_uuid,
+        };
         let response = self
             .http
             .post(format!("{}/job/output/commit", self.base_url()))
@@ -208,7 +168,7 @@ impl Client {
             .send()
             .await?;
         match claimed_response(response, job_id)?.json().await? {
-            OutputCommitAcknowledgment::Committed { catalog, .. } => {
+            OutputCommitAcknowledgment::Committed(CommitOutputResponse { catalog, .. }) => {
                 verify_committed_catalog(catalog_uuid, &catalog)
             }
             OutputCommitAcknowledgment::Legacy(_file_uuid) => Ok(()),
@@ -223,13 +183,13 @@ impl Client {
         size: u64,
         format: &str,
     ) -> Result<Transfer, Error> {
-        let body = serde_json::json!({
-            "job_id": job_id,
-            "agent_id": agent_id,
-            "filename": filename,
-            "size": size,
-            "format": format,
-        });
+        let body = CreateMultipartOutputRequest {
+            job_id,
+            agent_id,
+            filename: filename.into(),
+            size: Some(size),
+            format: Some(format.into()),
+        };
         let response = self
             .http
             .post(format!("{}/job/output/multipart/create", self.base_url()))
@@ -244,15 +204,16 @@ impl Client {
     async fn presign_multipart(
         &self,
         path: &str,
-        request: MultipartPresignRequest<'_>,
+        job_id: Uuid,
+        request: &impl Serialize,
     ) -> Result<catalog::PresignedUrl, Error> {
         let response = self
             .http
             .post(format!("{}{path}", self.base_url()))
-            .json(&request)
+            .json(request)
             .send()
             .await?;
-        Ok(claimed_response(response, request.job_id)?.json().await?)
+        Ok(claimed_response(response, job_id)?.json().await?)
     }
 
     pub async fn upload_multipart_part(
@@ -266,13 +227,16 @@ impl Client {
     ) -> Result<catalog::PresignedUrl, Error> {
         self.presign_multipart(
             "/job/output/multipart/upload",
-            MultipartPresignRequest {
-                job_id,
-                agent_id,
-                filename,
-                catalog_uuid,
-                upload_id,
-                part_number: Some(part_number),
+            job_id,
+            &UploadMultipartOutputRequest {
+                context: MultipartOutputContext {
+                    job_id,
+                    agent_id,
+                    filename: filename.into(),
+                    catalog_uuid,
+                },
+                upload_id: upload_id.into(),
+                part_number,
             },
         )
         .await
@@ -288,13 +252,15 @@ impl Client {
     ) -> Result<catalog::PresignedUrl, Error> {
         self.presign_multipart(
             "/job/output/multipart/complete",
-            MultipartPresignRequest {
-                job_id,
-                agent_id,
-                filename,
-                catalog_uuid,
-                upload_id,
-                part_number: None,
+            job_id,
+            &SessionMultipartOutputRequest {
+                context: MultipartOutputContext {
+                    job_id,
+                    agent_id,
+                    filename: filename.into(),
+                    catalog_uuid,
+                },
+                upload_id: upload_id.into(),
             },
         )
         .await
@@ -310,13 +276,15 @@ impl Client {
     ) -> Result<catalog::PresignedUrl, Error> {
         self.presign_multipart(
             "/job/output/multipart/abort",
-            MultipartPresignRequest {
-                job_id,
-                agent_id,
-                filename,
-                catalog_uuid,
-                upload_id,
-                part_number: None,
+            job_id,
+            &SessionMultipartOutputRequest {
+                context: MultipartOutputContext {
+                    job_id,
+                    agent_id,
+                    filename: filename.into(),
+                    catalog_uuid,
+                },
+                upload_id: upload_id.into(),
             },
         )
         .await
@@ -328,8 +296,11 @@ impl Client {
         agent_id: Uuid,
         filename: &str,
     ) -> Result<Option<Transfer>, Error> {
-        let body =
-            serde_json::json!({"job_id": job_id, "agent_id": agent_id, "filename": filename});
+        let body = PresignInputRequest {
+            job_id,
+            agent_id,
+            filename: filename.into(),
+        };
         let response = self
             .http
             .post(format!("{}/job/input/presign", self.base_url()))
@@ -348,8 +319,11 @@ impl Client {
         agent_id: Uuid,
         filename: &str,
     ) -> Result<AssetTransfer, Error> {
-        let body =
-            serde_json::json!({"job_id": job_id, "agent_id": agent_id, "filename": filename});
+        let body = PresignJobAssetRequest {
+            job_id,
+            agent_id,
+            filename: filename.into(),
+        };
         Ok(self
             .http
             .post(format!("{}/job/asset/presign", self.base_url()))
@@ -407,13 +381,15 @@ impl Client {
 
     /// Reads a published graph, optionally selecting an exact version.
     pub async fn graph(&self, graph_id: Uuid, version: Option<u64>) -> Result<DAG, Error> {
-        let mut request = self
+        Ok(self
             .http
-            .get(format!("{}/graphs/{graph_id}", self.base_url()));
-        if let Some(version) = version {
-            request = request.query(&[("version", version)]);
-        }
-        Ok(request.send().await?.error_for_status()?.json().await?)
+            .get(format!("{}/graphs/{graph_id}", self.base_url()))
+            .query(&ReadGraphQuery { version })
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     pub async fn fail(&self, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
@@ -437,7 +413,7 @@ impl Client {
         let response = self
             .http
             .post(format!("{}/job/{action}", self.base_url()))
-            .json(&serde_json::json!({ "job_id": job_id, "agent_id": agent_id }))
+            .json(&JobActionRequest { job_id, agent_id })
             .send()
             .await?;
         claimed_response(response, job_id)?;
@@ -483,20 +459,17 @@ impl GraphStore<Uuid> for Client {
 
     async fn graphs(
         &mut self,
-        page: graph::PageRequest,
+        page: PageRequest,
         graph_id: Option<Uuid>,
-    ) -> Result<graph::Page<Self::G>, Error> {
-        let mut query = vec![("limit", page.limit().to_string())];
-        if let Some(before) = page.before() {
-            query.push(("before", before.to_string()));
-        }
-        if let Some(graph_id) = graph_id {
-            query.push(("graph_id", graph_id.to_string()));
-        }
+    ) -> Result<Page<Self::G>, Error> {
         Ok(self
             .http
             .get(format!("{}/graphs", self.base_url()))
-            .query(&query)
+            .query(&PageQuery {
+                before: page.before(),
+                limit: Some(page.limit()),
+            })
+            .query(&ListGraphsQuery { graph_id })
             .send()
             .await?
             .error_for_status()?

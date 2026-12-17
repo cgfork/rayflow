@@ -4,7 +4,6 @@ use std::error::Error as StdError;
 
 use coordinator::mysql::MySqlLeaderElection;
 use pilot::{Config, Pilot};
-use runtime::backend::Backend;
 use uuid::Uuid;
 
 #[tokio::main]
@@ -21,15 +20,14 @@ async fn main() -> Result<(), Box<dyn StdError>> {
     let mut builder = toasty::Db::builder();
     builder.models(pilot::models());
     let db = builder.connect(&config.database_url).await?;
-    let backend = Backend::new(db.clone(), db);
     let node_id = Uuid::new_v4().to_string();
     let election = MySqlLeaderElection::new(
-        backend.db().clone(),
+        db.clone(),
         config.leader_name.clone(),
         node_id.clone(),
         config.leader_lease(),
     );
-    let mut pilot = Pilot::new(election, backend, config.batch, config.poll_interval())
+    let mut pilot = Pilot::new(election, db, config.batch, config.poll_interval())
         .with_gap_timeout(config.gap_timeout())
         .with_job_timeout_gap(config.job_timeout_gap);
 

@@ -432,7 +432,7 @@ fn sign_request<E>(
     // SigV4 encodes time at second precision. Use the same rounded instant for
     // credential limits and expires_at, so the returned expiry is exact.
     let signed_at = Timestamp::from_second(Timestamp::try_from(now)?.as_second())?;
-    let signing_time = SystemTime::from(signed_at);
+    let signing_time = SystemTime::try_from(signed_at).map_err(Error::Timestamp)?;
     let mut seconds = expires_in.as_secs();
     if let Some(expiry) = config.credentials.expiry() {
         let remaining = expiry

@@ -7,10 +7,14 @@ use std::{
 };
 
 use config::{Config as Builder, Environment, File};
-use scheduler::{GpuDevice, ResourceCapacity, validate_gpu_devices};
+use rayflow_api::{
+    agent::{GpuDevice, ResourceCapacity},
+    job::PollJobsRequest,
+};
 use serde::Deserialize;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use uuid::Uuid;
+use workflow::validate_gpu_devices;
 
 use crate::errors::Error;
 
@@ -84,6 +88,17 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Settings {
+    pub(crate) fn poll_request(&self, active_jobs: Vec<Uuid>) -> PollJobsRequest {
+        PollJobsRequest {
+            agent_id: self.id,
+            batch: self.batch,
+            resources: self.resources,
+            gpu_devices: self.gpu_devices.clone(),
+            active_jobs,
+            wait_ms: None,
+        }
+    }
+
     /// Loads rayflow configuration and RAYFLOW_AGENT_* overrides.
     ///
     /// If no explicit UUID is configured, the first startup generates one in
@@ -304,7 +319,6 @@ fn load_or_create_agent_id(workdir: &Path) -> Result<Uuid, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::PollRequest;
     use serde_json::json;
 
     fn valid_settings() -> Settings {
@@ -327,8 +341,7 @@ mod tests {
     #[test]
     fn polls_with_per_device_gpu_budgets() {
         let mut settings = valid_settings();
-        let request =
-            serde_json::to_value(PollRequest::from_settings(&settings, Vec::new())).unwrap();
+        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
         assert!(request.get("gpu_devices").is_none());
         assert_eq!(
             request["resources"],
@@ -344,8 +357,7 @@ mod tests {
             .unwrap();
         settings.gpu_devices = config.get("gpu_devices").unwrap();
         assert!(settings.validate().is_ok());
-        let request =
-            serde_json::to_value(PollRequest::from_settings(&settings, Vec::new())).unwrap();
+        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
         assert_eq!(
             request["resources"],
             json!({"cpu_cores": 2, "memory_bytes": 1024})
@@ -363,8 +375,7 @@ mod tests {
 
         settings.gpu_devices.truncate(1);
         assert!(settings.validate().is_ok());
-        let request =
-            serde_json::to_value(PollRequest::from_settings(&settings, Vec::new())).unwrap();
+        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
         assert_eq!(
             request["resources"],
             json!({"cpu_cores": 2, "memory_bytes": 1024})

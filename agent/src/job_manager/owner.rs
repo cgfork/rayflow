@@ -55,7 +55,7 @@ pub(super) fn acquire(settings: &Settings) -> Result<File, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use scheduler::ResourceCapacity;
+    use rayflow_api::agent::ResourceCapacity;
     use tempfile::tempdir;
 
     #[test]

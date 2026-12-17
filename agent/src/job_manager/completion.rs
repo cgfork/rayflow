@@ -4,11 +4,12 @@ use std::{
     time::Duration,
 };
 
-use graph::{
+use rayflow_api::job::JobArtifactName;
+use rayflow_core::graph::{
     GraphStore,
-    types::{DAG, Node},
+    domain::{dag::DAG, node::Node},
 };
-use scheduler::{Job, JobArtifactName};
+use rayflow_core::scheduler::domain::Job;
 use serde::{Deserialize, Serialize};
 use tokio::{
     fs,
@@ -208,7 +209,7 @@ where
 
     async fn completion_node(&self, job: &Job) -> Result<Node, Error> {
         let graph = self.load_graph(job).await?;
-        let node_id = job.node_run.get().node_id;
+        let node_id = job.node_id;
         graph
             .nodes
             .into_iter()

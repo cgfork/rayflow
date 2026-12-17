@@ -1,3 +1,5 @@
+mod legacy_graph;
+
 use toasty::migration::{MigrationFile, MigrationReport, MigrationSet};
 use url::Url;
 
@@ -149,6 +151,11 @@ pub const MIGRATIONS: MigrationSet = MigrationSet::new(&[
         "remove_required_gpu_cdi_device",
         include_str!("../migrations/0031_remove_required_gpu_cdi_device.sql"),
     ),
+    MigrationFile::new(
+        32,
+        "core_jobs",
+        include_str!("../migrations/0032_core_jobs.sql"),
+    ),
 ]);
 
 #[derive(Debug, thiserror::Error)]
@@ -159,6 +166,10 @@ pub enum Error {
     InvalidDatabaseUrl,
     #[error(transparent)]
     Database(#[from] toasty::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    InvalidLegacyData(String),
 }
 
 pub async fn initialize(database_url: &str) -> Result<MigrationReport, Error> {
@@ -191,5 +202,133 @@ pub async fn initialize(database_url: &str) -> Result<MigrationReport, Error> {
         .models(crate::models())
         .connect(database_url)
         .await?;
-    Ok(MIGRATIONS.apply(&db).await?)
+    let report = MIGRATIONS.apply(&db).await?;
+    let mut db = db;
+    let pending = toasty::sql::query(
+        "SELECT id FROM task_event WHERE id > COALESCE((SELECT `offset` FROM poll_offset WHERE name = 'task_event'), 0) LIMIT 1",
+    ).exec(&mut db).await?;
+    let dryrun = toasty::sql::query(
+        "SELECT id FROM command_entry WHERE JSON_CONTAINS_PATH(command, 'one', '$.Dryrun') AND id > COALESCE((SELECT `offset` FROM poll_offset WHERE name = 'command_entry'), 0) LIMIT 1",
+    ).exec(&mut db).await?;
+    if !pending.is_empty() || !dryrun.is_empty() {
+        return Err(Error::InvalidLegacyData(
+            "Drain legacy task events and Dryrun commands before switching to core".into(),
+        ));
+    }
+    convert_workflow_data(&mut db).await?;
+    Ok(report)
+}
+
+async fn convert_workflow_data(db: &mut toasty::Db) -> Result<(), Error> {
+    use rayflow_core::{
+        graph::db::{DraftGraph, Graph},
+        scheduler::{
+            ResourceSpec,
+            db::{Job, Status},
+        },
+        toastyext::util::columns,
+    };
+    use toasty::{Json, stmt::Type};
+
+    let mut tx = db.transaction().await?;
+    for row in Graph::all().exec(&mut tx).await? {
+        if is_legacy_graph(row.graph.as_ref()) {
+            let graph = legacy_graph::convert(row.graph.0)?;
+            Graph::filter_by_id(row.id)
+                .update()
+                .graph(Json(graph))
+                .updated_at(row.updated_at)
+                .exec(&mut tx)
+                .await?;
+        }
+    }
+    for row in DraftGraph::all().exec(&mut tx).await? {
+        if is_legacy_graph(row.graph.as_ref()) {
+            let graph = legacy_graph::convert(row.graph.0)?;
+            DraftGraph::filter_by_id(row.id)
+                .update()
+                .graph(Json(graph))
+                .updated_at(row.updated_at)
+                .exec(&mut tx)
+                .await?;
+        }
+    }
+    // Retain the old config IDs and audit fields. Core's config now contains the
+    // original requirements, while the SQL-only legacy columns are ignored.
+    toasty::sql::statement(
+        "UPDATE node_config SET config = JSON_SET(config, '$.cpu_millicores', required_cpu_cores * 1000,          '$.memory_bytes', required_memory_bytes, '$.gpu_memory_bytes', NULLIF(required_gpu_memory_bytes, 0)),          updated_at = updated_at WHERE NOT JSON_CONTAINS_PATH(config, 'one', '$.cpu_millicores')",
+    ).exec(&mut tx).await?;
+
+    let rows = toasty::sql::query(
+        "SELECT j.id, j.required_cpu_cores * 1000, n.config, n.lease FROM job j          LEFT JOIN node_config n ON n.uuid = j.node_config_id WHERE j.spec = ''",
+    ).column_types([Type::U64, Type::U64, Type::String, Type::U64]).exec(&mut tx).await?;
+    for row in rows {
+        let [id, cpu, config, lease] = columns(row)?;
+        let cpu = u64::try_from(cpu)?;
+        let job = Job::get_by_id(&mut tx, u64::try_from(id)?).await?;
+        let mut config = match config {
+            toasty::stmt::Value::Null => serde_json::Value::Null,
+            value => serde_json::from_str(&String::try_from(value)?)?,
+        };
+        let lease = match lease {
+            toasty::stmt::Value::Null => 0,
+            value => u64::try_from(value)?,
+        };
+        if let Some(config) = config.as_object_mut() {
+            config.insert("cpu_millicores".into(), serde_json::json!(cpu));
+            config.insert(
+                "memory_bytes".into(),
+                serde_json::json!(job.required_memory_bytes),
+            );
+            config.insert(
+                "gpu_memory_bytes".into(),
+                serde_json::json!(
+                    (job.required_gpu_memory_bytes > 0).then_some(job.required_gpu_memory_bytes)
+                ),
+            );
+        }
+        if matches!(job.status, Status::Scheduled | Status::Polled)
+            && (lease == 0
+                || serde_json::from_value::<rayflow_core::graph::domain::DockerSettings>(
+                    config.clone(),
+                )
+                .is_err())
+        {
+            return Err(Error::InvalidLegacyData(format!(
+                "Job {} has no valid pinned resource configuration and lease",
+                job.uuid
+            )));
+        }
+        Job::filter_by_id(job.id)
+            .update()
+            .spec(
+                ResourceSpec::new(
+                    cpu,
+                    job.required_memory_bytes,
+                    job.required_gpu_memory_bytes,
+                )
+                .to_string(),
+            )
+            .config(config)
+            .lease_ms(lease)
+            .required_cpu_millicores(cpu)
+            .updated_at(job.updated_at)
+            .exec(&mut tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+fn is_legacy_graph(graph: &serde_json::Value) -> bool {
+    graph["nodes"].as_array().is_some_and(|nodes| {
+        nodes.iter().any(|node| {
+            node["settings"].get("resource").is_some()
+                || ["inputs", "outputs", "assets"].iter().any(|field| {
+                    node[field].as_array().is_some_and(|ports| {
+                        ports.iter().any(|port| port.get("file_name").is_some())
+                    })
+                })
+        })
+    })
 }

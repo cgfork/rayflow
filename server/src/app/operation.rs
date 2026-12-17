@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 
-use event::Emit as CommandEmit;
-use event::command::Command;
-use event::command::CommandEntry;
+use autopilot::CommandEntry;
 use jiff::Timestamp;
-use runtime::command::RunConfig;
+use rayflow_core::execution::Command;
+use rayflow_core::execution::db::RunConfig;
 use toasty::Json;
 use uuid::Uuid;
 
@@ -49,15 +48,16 @@ impl<S> RunApp<S> {
             .updated_by(actor)
             .exec(&mut tx)
             .await?;
-        let mut entry = CommandEntry::new(
+        let entry = CommandEntry::append(
+            &mut tx,
             self.data_id,
             self.graph_id,
             Command::Start {
                 nodes,
                 run_config_id: Some(config.uuid),
             },
-        );
-        entry.command_offset = entry.emit(&mut tx).await?;
+        )
+        .await?;
         tx.commit().await?;
         Ok(entry)
     }
@@ -103,21 +103,6 @@ impl<S> RunApp<S> {
         self.emit_and_wait(Command::Resume { node }).await
     }
 
-    /// Dry-runs `nodes`, mock-succeeding their predecessors (empty starts the roots).
-    ///
-    /// Returns the emitted command entry.
-    pub async fn dryrun(&mut self, nodes: Vec<Uuid>) -> Result<CommandEntry, AppError> {
-        self.emit(Command::Dryrun { nodes }).await
-    }
-
-    /// Dry-runs `nodes` and waits until the command has been consumed.
-    ///
-    /// Waits on the emitted command's offset via [`wait_offset`](Self::wait_offset),
-    /// so it resolves once a consumer advances past the command.
-    pub async fn dryrun_wait(&mut self, nodes: Vec<Uuid>) -> Result<(), AppError> {
-        self.emit_and_wait(Command::Dryrun { nodes }).await
-    }
-
     /// Appends `command` to the command log and waits until the command has been
     /// consumed.
     async fn emit_and_wait(&mut self, command: Command) -> Result<(), AppError> {
@@ -129,9 +114,6 @@ impl<S> RunApp<S> {
     /// Appends `command` to the command log and returns the recorded entry (with
     /// the offset the log assigned it).
     async fn emit(&mut self, command: Command) -> Result<CommandEntry, AppError> {
-        let mut entry = CommandEntry::new(self.data_id, self.graph_id, command);
-        let offset = entry.emit(&mut self.db).await?;
-        entry.command_offset = offset;
-        Ok(entry)
+        Ok(CommandEntry::append(&mut self.db, self.data_id, self.graph_id, command).await?)
     }
 }

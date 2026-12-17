@@ -10,12 +10,13 @@ use axum::{
     routing::{get, post, put},
 };
 use catalog::{PresignOperation, PresignedUrl, model::Catalog};
-use event::task::Task;
 use futures_util::{Stream, stream};
-use graph::types::{Node, NodeSettings, Output};
 use jiff::Timestamp;
-use runtime::command::NodeRun;
-use scheduler::{JobArtifactName, ResourceCapacity};
+use rayflow_api::{agent::ResourceCapacity, job::JobArtifactName};
+use rayflow_core::{
+    graph::{Kind, Output, domain::settings::NodeSettings},
+    scheduler::db::Status,
+};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::{fs, net::TcpListener, task::JoinHandle};
@@ -141,7 +142,7 @@ impl Fixture {
     fn archive_catalog(&self, filename: JobArtifactName, size: u64, uploaded: bool) -> Catalog {
         let mut catalog = Catalog::new(
             self.catalog_id(filename),
-            format!("/jobs/{}/{}", self.job.uuid, filename.as_str()),
+            format!("/jobs/{}/{}", self.job.id, filename.as_str()),
             format!("s3://results/{}", filename.as_str()),
             size,
             "application/json",
@@ -152,7 +153,7 @@ impl Fixture {
 
     fn claim(&self, headers: &HeaderMap, body: &Value) {
         assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
-        assert_eq!(body["job_id"], json!(self.job.uuid));
+        assert_eq!(body["job_id"], json!(self.job.id));
         assert_eq!(body["agent_id"], json!(self.agent_id));
     }
 }
@@ -394,8 +395,8 @@ impl Harness {
                 inputs: vec![],
                 outputs: if let Some(filename) = output {
                     vec![Output {
-                        file_name: filename.into(),
-                        kind: graph::types::Kind::File,
+                        name: filename.into(),
+                        kind: Kind::File,
                     }]
                 } else {
                     vec![]
@@ -403,28 +404,26 @@ impl Harness {
             }],
             ..DAG::default()
         };
-        let run_id = Uuid::new_v4();
-        let task = Task::new(Uuid::new_v4(), graph.id, node_id, 1);
-        let mut job = Job::new(&task, run_id, Uuid::new_v4(), Uuid::new_v4());
-        job.node_run_id = Uuid::new_v4();
-        job.node_run = NodeRun {
-            id: 1,
-            uuid: job.node_run_id,
-            run_id,
-            data_id: task.data_id,
+        let job = Job {
+            id: Uuid::new_v4(),
             graph_id: graph.id,
-            version: 1,
+            version: graph.version,
             node_id,
-            revision: 0,
-            status: "Running".into(),
-            ineffective: 0,
+            task_id: Uuid::new_v4(),
+            spec: "1c256m".into(),
+            priority: 0,
+            status: Status::Polled,
+            config: None,
+            required_cpu_millicores: 1000,
+            required_memory_bytes: 1,
+            required_gpu_memory_bytes: 0,
+            assigned_gpu_cde_device: None,
+            expired_at: None,
             created_at: now,
             updated_at: now,
-            run: Default::default(),
-        }
-        .into();
-        let metadata = settings.workdir.join(job.uuid.to_string());
-        let data = settings.data_dir.join(job.uuid.to_string());
+        };
+        let metadata = settings.workdir.join(job.id.to_string());
+        let data = settings.data_dir.join(job.id.to_string());
         write_json(&metadata.join("job.json"), &job).await.unwrap();
         write_json(
             &metadata.join("result.json"),
@@ -488,19 +487,15 @@ impl Harness {
     }
 
     fn metadata(&self) -> PathBuf {
-        self.settings
-            .workdir
-            .join(self.fixture.job.uuid.to_string())
+        self.settings.workdir.join(self.fixture.job.id.to_string())
     }
 
     fn data(&self) -> PathBuf {
-        self.settings
-            .data_dir
-            .join(self.fixture.job.uuid.to_string())
+        self.settings.data_dir.join(self.fixture.job.id.to_string())
     }
 
     async fn report(&self, manager: &JobManager<NoContainers, Client>) -> Result<(), Error> {
-        manager.advance_completion(self.fixture.job.uuid).await
+        manager.advance_completion(self.fixture.job.id).await
     }
 
     async fn upload_usage(
@@ -508,7 +503,7 @@ impl Harness {
         manager: &JobManager<NoContainers, Client>,
     ) -> Result<bool, Error> {
         manager
-            .upload_artifact(self.fixture.job.uuid, JobArtifactName::Usage)
+            .upload_artifact(self.fixture.job.id, JobArtifactName::Usage)
             .await
     }
 }
@@ -531,7 +526,7 @@ async fn reports_each_terminal_outcome_before_archiving_the_result() {
 #[tokio::test]
 async fn requires_committed_outputs_before_success_and_retries_archival_afterward() {
     let harness = Harness::new("succeed", Some("result.bin")).await;
-    let id = harness.fixture.job.uuid;
+    let id = harness.fixture.job.id;
     let manager = harness.manager().await;
     assert!(manager.active_job_ids().contains(&id));
     {
@@ -881,7 +876,7 @@ async fn retries_unacknowledged_output_commits_and_terminal_reports() {
     let harness = Harness::new("succeed", Some("result.bin")).await;
     let manager = harness.manager().await;
     let dir = harness.metadata();
-    let id = harness.fixture.job.uuid;
+    let id = harness.fixture.job.id;
     for status in [StatusCode::FOUND, StatusCode::NO_CONTENT] {
         harness.fixture.traffic.lock().unwrap().output_commit_error = Some(status);
         assert!(harness.report(&manager).await.is_err());
@@ -1031,7 +1026,7 @@ async fn recovers_legacy_frozen_result_bytes_and_upload_receipt() {
     write_json(
         &dir.join(LEGACY_PUBLICATION_FILE),
         &json!({
-            "job_id": harness.fixture.job.uuid,
+            "job_id": harness.fixture.job.id,
             "action": "succeeded",
             "json": expected,
         }),
@@ -1056,7 +1051,7 @@ async fn recovers_legacy_frozen_result_bytes_and_upload_receipt() {
     write_json(
         &dir.join(LEGACY_RECEIPT_FILE),
         &json!({
-            "job_id": harness.fixture.job.uuid,
+            "job_id": harness.fixture.job.id,
             "catalog_uuid": harness.fixture.catalog_id,
             "result": serde_json::from_str::<Value>(&expected).unwrap(),
         }),
@@ -1110,7 +1105,7 @@ async fn cleans_shared_metadata_and_data_directory() {
     harness.settings.data_dir = harness.settings.workdir.clone();
     harness.settings.asset_dir = harness._root.path().join("asset-volume");
     harness.settings.asset_cache_max_bytes = 0;
-    let assets = harness.settings.job_asset_dir(harness.fixture.job.uuid);
+    let assets = harness.settings.job_asset_dir(harness.fixture.job.id);
     fs::create_dir_all(&assets).await.unwrap();
     write_json(&metadata.join(ASSET_STAGE_FILE), &true)
         .await
@@ -1161,7 +1156,7 @@ async fn resumes_cleanup_after_a_relinked_data_root_is_restored() {
 
     let original = harness._root.path().join("original-data");
     let replacement = harness._root.path().join("replacement");
-    let sentinel = replacement.join(harness.fixture.job.uuid.to_string());
+    let sentinel = replacement.join(harness.fixture.job.id.to_string());
     fs::create_dir_all(&sentinel).await.unwrap();
     fs::write(sentinel.join("unrelated.txt"), b"unrelated")
         .await

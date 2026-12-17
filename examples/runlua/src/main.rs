@@ -8,23 +8,16 @@ use std::{
 };
 
 use catalog::directory::{DIRECTORY_MANIFEST, DirectoryManifest, MAX_MANIFEST_BYTES};
-use graph::{
-    types::{DAG, Kind},
-    validator::validate_assets,
-};
 use mlua::{Lua, LuaSerdeExt, MultiValue, Value, chunk::ChunkMode};
+use rayflow_core::graph::{Kind, domain::dag::DAG};
 use serde::Deserialize;
 use uuid::Uuid;
+use workflow::graph::validate_assets;
 
 mod paths;
 
 #[derive(Deserialize)]
 struct JobPin {
-    node_run: NodeRunPin,
-}
-
-#[derive(Deserialize)]
-struct NodeRunPin {
     graph_id: Uuid,
     version: u64,
     node_id: Uuid,
@@ -123,9 +116,7 @@ fn run(
     let script_bytes = read(script)?;
     let job = metadata(&mounts.job)?;
     let graph = metadata(&mounts.graph)?;
-    let pin = JobPin::deserialize(&job)
-        .map_err(mlua::Error::external)?
-        .node_run;
+    let pin = JobPin::deserialize(&job).map_err(mlua::Error::external)?;
     let dag = DAG::deserialize(&graph).map_err(mlua::Error::external)?;
     if dag.id != pin.graph_id || dag.version != pin.version {
         return Err(mlua::Error::runtime(
@@ -138,7 +129,7 @@ fn run(
         .enumerate()
         .find(|(_, node)| node.id == pin.node_id)
         .ok_or_else(|| mlua::Error::runtime("job node is missing from the pinned graph"))?;
-    validate_assets(&node).map_err(mlua::Error::external)?;
+    validate_assets(&node).map_err(mlua::Error::runtime)?;
 
     let lua = Lua::new();
     let rayflow = lua.create_table()?;
@@ -155,19 +146,16 @@ fn run(
     rayflow.set(
         "input_path",
         lua.create_function(move |lua, (name, member): (String, Option<String>)| {
-            let port = inputs
-                .iter()
-                .find(|port| port.file_name == name)
-                .ok_or_else(|| mlua::Error::runtime(format!("input is not declared: {name}")))?;
+            if !inputs.iter().any(|input| input.output.name == name) {
+                return Err(mlua::Error::runtime(format!(
+                    "input is not declared: {name}"
+                )));
+            }
             let relative = paths::relative(&name, member.as_deref())?;
             let Some(path) = paths::existing(&input, &name)? else {
-                return if port.required {
-                    Err(mlua::Error::runtime(format!(
-                        "required input is missing: {name}"
-                    )))
-                } else {
-                    Ok(None)
-                };
+                return Err(mlua::Error::runtime(format!(
+                    "required input is missing: {name}"
+                )));
             };
             let path = if member.is_some() {
                 if !path.is_dir() {
@@ -182,26 +170,22 @@ fn run(
                 path
             };
             lua.create_string(path.as_os_str().as_encoded_bytes())
-                .map(Some)
         })?,
     )?;
 
     rayflow.set(
         "list_input",
         lua.create_function(move |lua, name: String| {
-            let port = list_inputs
-                .iter()
-                .find(|port| port.file_name == name)
-                .ok_or_else(|| mlua::Error::runtime(format!("input is not declared: {name}")))?;
+            if !list_inputs.iter().any(|input| input.output.name == name) {
+                return Err(mlua::Error::runtime(format!(
+                    "input is not declared: {name}"
+                )));
+            }
             let name = paths::relative(&name, None)?;
             let Some(path) = paths::existing(&input_for_list, &name)? else {
-                return if port.required {
-                    Err(mlua::Error::runtime(format!(
-                        "required input is missing: {name}"
-                    )))
-                } else {
-                    Ok(Value::Nil)
-                };
+                return Err(mlua::Error::runtime(format!(
+                    "required input is missing: {name}"
+                )));
             };
             if !path.is_dir() {
                 return Err(mlua::Error::runtime(format!(
@@ -228,7 +212,7 @@ fn run(
         lua.create_function(move |lua, (name, member): (String, Option<String>)| {
             let port = outputs
                 .iter()
-                .find(|port| port.file_name == name)
+                .find(|port| port.name == name)
                 .ok_or_else(|| mlua::Error::runtime(format!("output is not declared: {name}")))?;
             if port.kind == Kind::File && member.is_some() {
                 return Err(mlua::Error::runtime(format!(
@@ -244,7 +228,7 @@ fn run(
     rayflow.set(
         "asset_path",
         lua.create_function(move |lua, name: String| {
-            if !assets.iter().any(|asset| asset.file_name == name) {
+            if !assets.iter().any(|asset| asset.asset_name == name) {
                 return Err(mlua::Error::runtime(format!(
                     "asset is not declared: {name}"
                 )));

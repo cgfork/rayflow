@@ -29,11 +29,15 @@ use catalog::{
     },
     model::Catalog,
 };
-use event::task::Task;
-use graph::types::{AssetRef, DAG, Input, Kind, Node, NodeSettings, Output};
 use jiff::Timestamp;
-use runtime::command::{NodeRun, Run};
-use scheduler::{Job, ResourceCapacity, actuator::Status};
+use rayflow_api::agent::ResourceCapacity;
+use rayflow_core::{
+    graph::{
+        Asset, Input, Kind, Output,
+        domain::{dag::DAG, node::Node},
+    },
+    scheduler::{db::Status, domain::Job},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -70,27 +74,25 @@ struct Upload {
 
 impl Fixture {
     fn new(endpoint: String, agent_id: Uuid) -> Self {
-        let node = |name: &str, inputs: Vec<Input>, outputs: Vec<Output>| Node {
+        let node = |name: &str, inputs: Vec<Input<Uuid>>, outputs: Vec<Output>| Node {
             id: Uuid::new_v4(),
             name: name.into(),
             node_type: "docker".into(),
             assets: vec![],
-            settings: NodeSettings::default(),
+            settings: Default::default(),
             inputs,
             outputs,
         };
         let output = |name: &str, kind| Output {
-            file_name: name.into(),
+            name: name.into(),
             kind,
         };
         let producer = node("producer", vec![], vec![output("original.bin", Kind::File)]);
         let consumer = node(
             "consumer",
             vec![Input {
-                file_name: "staged/renamed.bin".into(),
-                source: "producer.original.bin".into(),
-                required: true,
-                format: None,
+                node_id: producer.id,
+                output: producer.outputs[0].clone(),
             }],
             vec![
                 output("result.bin", Kind::File),
@@ -106,39 +108,24 @@ impl Fixture {
             ..DAG::default()
         };
         let now = Timestamp::now();
-        let run = Run {
-            id: 1,
-            uuid: Uuid::new_v4(),
-            data_id: Uuid::new_v4(),
+        let job = Job {
+            id: Uuid::new_v4(),
             graph_id: graph.id,
             version: graph.version,
-            revision: 3,
+            node_id: consumer.id,
+            task_id: Uuid::new_v4(),
+            spec: "1c256m".into(),
+            priority: 0,
+            status: Status::Polled,
+            config: None,
+            required_cpu_millicores: 1000,
+            required_memory_bytes: 1,
+            required_gpu_memory_bytes: 0,
+            assigned_gpu_cde_device: None,
+            expired_at: None,
             created_at: now,
             updated_at: now,
         };
-        let node_run = |id, node_id, status: &str| NodeRun {
-            id,
-            uuid: Uuid::new_v4(),
-            run_id: run.uuid,
-            data_id: run.data_id,
-            graph_id: graph.id,
-            version: graph.version,
-            node_id,
-            revision: run.revision,
-            status: status.into(),
-            ineffective: 0,
-            created_at: now,
-            updated_at: now,
-            run: run.clone().into(),
-        };
-        let consumer = node_run(2, consumer.id, "Running");
-        let task = Task::new(run.data_id, graph.id, consumer.node_id, consumer.id);
-        let mut job = Job::new(&task, run.uuid, Uuid::new_v4(), Uuid::new_v4());
-        job.node_run_id = consumer.uuid;
-        job.status = Status::Polled;
-        job.agent_id = Some(agent_id);
-        job.run = run.clone().into();
-        job.node_run = consumer.into();
         Self {
             graph,
             job,
@@ -153,7 +140,7 @@ impl Fixture {
     }
 
     fn verify_claim(&self, request: &Claim) {
-        assert_eq!(request.job_id, self.job.uuid);
+        assert_eq!(request.job_id, self.job.id);
         assert_eq!(request.agent_id, self.agent_id);
     }
 
@@ -210,7 +197,7 @@ async fn presign_input(
     Json(claim): Json<Claim>,
 ) -> Json<Transfer> {
     fixture.verify_claim(&claim);
-    assert_eq!(claim.filename, "staged/renamed.bin");
+    assert_eq!(claim.filename, "original.bin");
     fixture.record(format!("presign {}", claim.filename));
     Json(fixture.transfer(
         Uuid::new_v4(),
@@ -313,14 +300,14 @@ struct AssetJob {
 impl AssetJob {
     fn new(fixture: &Fixture, settings: &Settings, asset_id: Uuid, file_name: &str) -> Self {
         let mut job = fixture.job.clone();
-        job.uuid = Uuid::new_v4();
+        job.id = Uuid::new_v4();
         let mut node = fixture.graph.nodes[1].clone();
-        node.assets.push(AssetRef {
+        node.assets.push(Asset {
             asset_id,
-            file_name: file_name.into(),
+            asset_name: file_name.into(),
         });
         Self {
-            staging_dir: settings.asset_dir.join("jobs").join(job.uuid.to_string()),
+            staging_dir: settings.asset_dir.join("jobs").join(job.id.to_string()),
             job,
             node,
         }
@@ -331,7 +318,7 @@ impl AssetJob {
     }
 
     fn staged(&self) -> PathBuf {
-        self.staging_dir.join(&self.node.assets[0].file_name)
+        self.staging_dir.join(&self.node.assets[0].asset_name)
     }
 }
 
@@ -344,7 +331,7 @@ fn asset_routes(fixture: Arc<Fixture>, jobs: &[&AssetJob], corrupt_first_downloa
         .iter()
         .map(|job| {
             let asset = &job.node.assets[0];
-            ((job.job.uuid, asset.file_name.clone()), asset.asset_id)
+            ((job.job.id, asset.asset_name.clone()), asset.asset_id)
         })
         .collect();
     Router::new()
@@ -667,9 +654,9 @@ async fn refreshes_asset_grants_without_restarting_completed_ranges() {
     let asset_id = Uuid::new_v4();
     let catalog_id = Uuid::new_v4();
     let mut node = fixture.graph.nodes[1].clone();
-    node.assets.push(AssetRef {
+    node.assets.push(Asset {
         asset_id,
-        file_name: "asset.bin".into(),
+        asset_name: "asset.bin".into(),
     });
     let mut bytes = vec![1; SIZE];
     bytes[PART_SIZE..2 * PART_SIZE].fill(2);
@@ -750,7 +737,7 @@ async fn refreshes_asset_grants_without_restarting_completed_ranges() {
     let stage = settings
         .asset_dir
         .join("jobs")
-        .join(fixture.job.uuid.to_string());
+        .join(fixture.job.id.to_string());
     let transfer = JobTransfer::new(Client::new(settings).unwrap()).unwrap();
     transfer.prepare_assets(&fixture.job, &node).await.unwrap();
     assert_eq!(fs::read(stage.join("asset.bin")).await.unwrap(), bytes);
@@ -796,21 +783,20 @@ async fn transfers_renamed_input_and_commits_file_and_directory_outputs_once() {
         .with_state(fixture.clone());
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
 
-    let data = settings.data_dir.join(fixture.job.uuid.to_string());
+    let data = settings.data_dir.join(fixture.job.id.to_string());
     let node = fixture
         .graph
         .nodes
         .iter()
-        .find(|node| node.id == fixture.job.node_run.get().node_id)
+        .find(|node| node.id == fixture.job.node_id)
         .unwrap();
     let transfer = JobTransfer::new(Client::new(settings.clone()).unwrap()).unwrap();
-    let staged_input = data.join("inputs/staged/renamed.bin");
+    let staged_input = data.join("inputs/original.bin");
     transfer
         .prepare_input(&fixture.job, &data, node)
         .await
         .unwrap();
     assert_eq!(fs::read(&staged_input).await.unwrap(), SOURCE);
-    assert!(!data.join("inputs/original.bin").exists());
 
     let output = data.join("outputs");
     fs::create_dir_all(output.join("bundle/empty"))
@@ -852,7 +838,7 @@ async fn transfers_renamed_input_and_commits_file_and_directory_outputs_once() {
     assert_eq!(
         traffic.calls,
         [
-            "presign staged/renamed.bin",
+            "presign original.bin",
             "download original.bin",
             "prepare result.bin",
             "upload result.bin",

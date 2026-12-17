@@ -11,11 +11,14 @@ use agent::{
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions};
 use coordinator::mysql::MySqlLeaderElection;
-use graph::types::{DAG, Node, NodeSettings, Resource};
 use pilot::Pilot;
+use rayflow_api::agent::ResourceCapacity;
+use rayflow_core::{
+    execution::db::{NodeRun, Task},
+    graph::domain::{dag::DAG, node::Node, settings::NodeSettings},
+    scheduler::db::{Job, Status},
+};
 use reqwest::{Method, StatusCode};
-use runtime::{backend::Backend, command::NodeRun};
-use scheduler::{Job, ResourceCapacity, actuator::Status};
 use serde_json::{Value, json};
 use toasty::Db;
 use tokio::{net::TcpListener, task::JoinSet, time};
@@ -56,14 +59,14 @@ async fn run_workflow(mut db: Db) {
         "test-pilot",
         Duration::from_secs(20),
     );
-    let mut pilot = Pilot::new(election, Backend::new(db.clone(), db.clone()), 16, POLL);
+    let mut pilot = Pilot::new(election, db.clone(), 16, POLL);
     let mut settings = Settings::new(
         Uuid::new_v4(),
         &server_url,
         workdir.path().join("jobs"),
         ResourceCapacity {
             cpu_cores: 2,
-            memory_bytes: MEMORY * 2,
+            memory_bytes: MEMORY * 16,
         },
     );
     settings.poll_interval = POLL;
@@ -146,14 +149,15 @@ async fn exercise_workflow(
     )
     .await;
     let initial = wait_for_running_job(&db, &docker, None).await;
-    let run_id = initial.run_id;
+    let initial_node = job_node(&db, &initial).await;
+    let run_id = initial_node.run_id;
     manager
         .stop(initial.uuid, StopReason::Yielded)
         .await
         .unwrap();
     let pending = wait_for_nodes(&http, &api, run_id, &[(first, "Pending")]).await;
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].0.uuid, initial.node_run_id);
+    assert_eq!(pending[0].0.uuid, initial_node.uuid);
     let yielded = Job::filter_by_uuid(initial.uuid)
         .get(&mut db.clone())
         .await
@@ -171,7 +175,7 @@ async fn exercise_workflow(
     )
     .await;
     let resumed = wait_for_running_job(&db, &docker, Some(yielded.uuid)).await;
-    assert_eq!(resumed.node_run_id, initial.node_run_id);
+    assert_eq!(job_node(&db, &resumed).await.uuid, initial_node.uuid);
     assert_ne!(resumed.task_id, yielded.task_id);
     let exec = docker
         .docker()
@@ -207,7 +211,10 @@ async fn exercise_workflow(
     )
     .await;
     assert!(!nodes.iter().any(|(node_run, _)| node_run.node_id == last));
-    let jobs = Job::filter_by_run_id(run_id)
+    let nodes = NodeRun::filter_by_run_id(run_id).select(NodeRun::fields().id());
+    let tasks =
+        Task::filter(Task::fields().node_run_id().in_query(nodes)).select(Task::fields().id());
+    let jobs = Job::filter(Job::fields().task_id().in_query(tasks))
         .order_by(Job::fields().id().asc())
         .exec(&mut db.clone())
         .await
@@ -221,6 +228,12 @@ async fn exercise_workflow(
             Status::Failed
         ],
     );
+}
+
+async fn job_node(db: &Db, job: &Job) -> NodeRun {
+    let mut db = db.clone();
+    let task = Task::get_by_id(&mut db, job.task_id).await.unwrap();
+    NodeRun::get_by_id(&mut db, task.node_run_id).await.unwrap()
 }
 
 fn workflow(image: &str) -> DAG {
@@ -241,13 +254,10 @@ fn workflow(image: &str) -> DAG {
             node_type: "docker".into(),
             assets: vec![],
             settings: NodeSettings {
-                config: json!({"image": image, "command": ["sh", "-c", command]}),
-                resource: Resource {
-                    cpu_cores: 1,
-                    memory_bytes: MEMORY,
-                    gpu_memory_bytes: None,
-                },
-                timeout: Duration::from_secs(120),
+                config: json!({
+                    "image": image, "command": ["sh", "-c", command],
+                    "cpu_millicores": 1000, "memory_bytes": MEMORY, "timeout": "120s",
+                }),
                 overrides: Default::default(),
             },
             inputs: vec![],

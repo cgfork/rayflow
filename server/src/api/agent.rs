@@ -1,16 +1,12 @@
+pub use rayflow_api::agent::ListAgentsQuery;
+
 use axum::{
     Json, Router,
     extract::{Query, State},
     routing::get,
 };
-use serde::Deserialize;
 
 use crate::app::{AgentView, App, AppError, Page, PageQuery};
-
-#[derive(Debug, Deserialize)]
-pub struct ListAgentsQuery {
-    pub online: Option<bool>,
-}
 
 pub(super) fn routes<S>() -> Router<App<S>>
 where

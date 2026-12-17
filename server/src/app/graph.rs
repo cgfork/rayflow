@@ -1,22 +1,11 @@
 //! Published graph read operations.
 
-use std::collections::HashMap;
-
-use graph::diff::DagDiff;
-use graph::types::DAG;
-use graph::{Diff, DraftGraphStore, ForkPoint, GraphStore};
-use scheduler::actuator::NodeConfig;
-use serde::Serialize;
+use rayflow_api::graph::GraphComparison;
+use rayflow_core::graph::domain::dag::DAG;
+use rayflow_core::graph::{Diff, DraftGraphStore, ForkPoint, GraphStore};
 use uuid::Uuid;
 
 use super::{App, AppError, Page, PageQuery};
-
-#[derive(Debug, Serialize)]
-pub(crate) struct GraphComparison {
-    changes: Vec<DagDiff>,
-    before_node_names: HashMap<Uuid, String>,
-    after_node_names: HashMap<Uuid, String>,
-}
 
 impl<S> App<S> {
     pub async fn shared_graph_nodes(
@@ -104,7 +93,17 @@ impl<S> App<S> {
     }
 
     pub async fn read_graph_draft(&self, graph_id: Uuid) -> Result<DAG, AppError> {
-        Ok(self.db.clone().read(graph_id).await?)
+        self.db
+            .clone()
+            .read(graph_id)
+            .await
+            .map_err(|error| match error {
+                rayflow_core::errors::Error::Graph {
+                    kind: rayflow_core::errors::GraphError::NotFound,
+                    ..
+                } => AppError::GraphDraftNotFound(graph_id),
+                other => other.into(),
+            })
     }
 
     pub async fn write_graph_draft(
@@ -130,40 +129,11 @@ impl<S> App<S> {
     pub async fn publish_graph_draft(&self, graph_id: Uuid, actor: &str) -> Result<DAG, AppError> {
         let mut db = self.db.clone();
         let mut tx = db.transaction().await?;
+        let draft = tx.read(graph_id).await?;
+        workflow::graph::validate(&draft).map_err(AppError::InvalidGraph)?;
+        super::asset::validate_graph_assets(&mut tx, &draft).await?;
         tx.publish(graph_id, actor).await?;
         let graph = tx.load(graph_id, None).await?;
-        super::asset::validate_graph_assets(&mut tx, &graph).await?;
-        for node in &graph.nodes {
-            for settings in node.settings.named_settings() {
-                if graph.updated_at.checked_add(settings.timeout).is_err()
-                    || graph.updated_at.checked_sub(settings.timeout).is_err()
-                {
-                    return Err(AppError::InvalidRequest(format!(
-                        "{}: timeout is outside timestamp range",
-                        node.name
-                    )));
-                }
-                NodeConfig::create()
-                    .uuid(Uuid::new_v4())
-                    .node_id(node.id)
-                    .version(graph.version)
-                    .name(settings.name)
-                    .annotation_match(settings.annotation_match)
-                    .config(settings.config.clone())
-                    .lease(settings.timeout_ms())
-                    .required_cpu_cores(settings.resource.cpu_cores)
-                    .required_memory_bytes(settings.resource.memory_bytes)
-                    .required_gpu_memory_bytes(
-                        settings.resource.gpu_memory_bytes.unwrap_or_default(),
-                    )
-                    .created_at(graph.created_at)
-                    .updated_at(graph.updated_at)
-                    .created_by(actor.to_owned())
-                    .updated_by(actor.to_owned())
-                    .exec(&mut tx)
-                    .await?;
-            }
-        }
         tx.commit().await?;
         Ok(graph)
     }

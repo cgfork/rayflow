@@ -1,14 +1,8 @@
-use std::collections::HashMap;
+use rayflow_api::user::{ResolveUsersRequest, ResolveUsersResponse};
 
 use axum::{Json, Router, extract::State, routing::post};
-use serde::Deserialize;
 
 use crate::app::{App, AppError};
-
-#[derive(Deserialize)]
-struct ResolveUsersRequest {
-    ids: Vec<String>,
-}
 
 pub(super) fn routes<S>() -> Router<App<S>>
 where
@@ -20,6 +14,6 @@ where
 async fn resolve_users<S>(
     State(app): State<App<S>>,
     Json(request): Json<ResolveUsersRequest>,
-) -> Result<Json<HashMap<String, String>>, AppError> {
+) -> Result<Json<ResolveUsersResponse>, AppError> {
     app.resolve_users(request.ids).await.map(Json)
 }

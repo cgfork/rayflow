@@ -28,7 +28,9 @@ fn default_leader_lease_ms() -> u64 {
 }
 
 fn default_gap_timeout_ms() -> u64 {
-    event::poll::Config::default().gap_timeout.as_millis() as u64
+    rayflow_core::poll::Config::default()
+        .gap_timeout
+        .as_millis() as u64
 }
 
 fn default_job_timeout_gap() -> Duration {

@@ -2,45 +2,50 @@
 
 //! Read-side state of a run: node runs joined with their graph node.
 
-use graph::Graph;
-use graph::GraphStore;
-use graph::types::DAG;
-use runtime::command::{NodeRun, Run};
-use serde::Serialize;
+use rayflow_core::execution::db::{NodeRun, Run};
+use rayflow_core::graph::Graph;
+use rayflow_core::graph::GraphStore;
+use rayflow_core::graph::domain::{dag::DAG, node::Node};
 use uuid::Uuid;
 
-use crate::api::run::{FileDirection, RunFileDownloadRequest, Transfer};
-use crate::app::job::{output_catalog_filename, resolve_input_source};
+use crate::app::job::output_catalog_filename;
 use crate::app::{App, AppError, Page, PageQuery, RunApp};
 use catalog::{FileSystem, ObjectStorage, PresignOperation};
-use event::task::Task;
-use event::task_event::{TaskEvent, TaskEventEntry};
-use event::{Emit as TaskEventWrite, Read as TaskRead};
-
-#[derive(Debug, Serialize)]
-pub struct RunView {
-    pub run: Run,
-    pub graph: DAG,
-    pub node_runs: Vec<(NodeRun, graph::types::Node)>,
-}
+use rayflow_api::run::{FileDirection, RunFileDownloadRequest, RunView, Transfer};
+use rayflow_core::{
+    execution::db::Task,
+    scheduler::db::{Job, TaskAction},
+    toastyext::SelectForUpdateExt,
+};
 
 impl<S> App<S> {
-    /// Emits an event for a task after resolving its run and node references.
+    /// Records an outcome for the latest delivery of an existing task.
     pub async fn emit_task_event(
         &self,
         task_id: Uuid,
-        event: TaskEvent,
-    ) -> Result<TaskEventEntry, AppError> {
+        action: TaskAction,
+    ) -> Result<Uuid, AppError> {
         let mut db = self.db.clone();
-        let task = Task::read(&mut db, task_id)
-            .await
-            .map_err(|error| match error {
-                event::Error::TaskNotFound(task_id) => AppError::TaskNotFound(task_id),
-                error => AppError::from(error),
-            })?;
-        let entry = TaskEventEntry::new(&task, event);
-        entry.emit(&mut db).await?;
-        Ok(entry)
+        let mut tx = db.transaction().await?;
+        if Task::filter_by_id(task_id)
+            .first()
+            .exec(&mut tx)
+            .await?
+            .is_none()
+        {
+            return Err(AppError::TaskNotFound(task_id));
+        }
+        let job = tx
+            .select_for_update(
+                Job::filter_by_task_id(task_id)
+                    .order_by(Job::fields().id().desc())
+                    .first(),
+            )
+            .await?
+            .ok_or(AppError::JobNotFound(task_id))?;
+        let id = Self::finish_job(&mut tx, job, None, action).await?;
+        tx.commit().await?;
+        Ok(id)
     }
 
     pub async fn download_run_file(
@@ -64,22 +69,22 @@ impl<S> App<S> {
                     .data
                     .outputs
                     .iter()
-                    .find(|output| output.file_name == filename)
+                    .find(|output| output.name == filename)
                     .ok_or_else(|| {
                         AppError::InvalidRequest("file is not a declared output".into())
                     })?;
                 (request.node_id, output)
             }
             FileDirection::Input => {
-                let input = node
+                let binding = node
                     .data
                     .inputs
                     .iter()
-                    .find(|input| input.file_name == filename)
+                    .find(|input| input.output.name == filename)
                     .ok_or_else(|| {
                         AppError::InvalidRequest("file is not a declared input".into())
                     })?;
-                resolve_input_source(&graph, &input.source)?
+                (binding.node_id, &binding.output)
             }
         };
         let filename = output_catalog_filename(output);
@@ -196,10 +201,7 @@ where
     <S as GraphStore<Uuid>>::Err: Send + Sync + 'static,
 {
     /// Returns the state of `node_id`: its node run combined with the graph node.
-    pub async fn node_state(
-        &self,
-        node_id: Uuid,
-    ) -> Result<(NodeRun, graph::types::Node), AppError> {
+    pub async fn node_state(&self, node_id: Uuid) -> Result<(NodeRun, Node), AppError> {
         let run = self.run().await?;
         // Load the graph before the node run so no node run row is held across an
         // await (it keeps this future `Send`, so it can be used as a handler).
@@ -220,7 +222,7 @@ where
     }
 
     /// Returns effective node states at or before the run's current revision.
-    pub async fn graph_state(&self) -> Result<Vec<(NodeRun, graph::types::Node)>, AppError> {
+    pub async fn graph_state(&self) -> Result<Vec<(NodeRun, Node)>, AppError> {
         let run = self.run().await?;
         // Load the graph before the node runs so no node run row is held across
         // an await (it keeps this future `Send`, so it can be used as a handler).
@@ -232,7 +234,7 @@ where
         &self,
         run: Run,
         graph: &DAG,
-    ) -> Result<Vec<(NodeRun, graph::types::Node)>, AppError> {
+    ) -> Result<Vec<(NodeRun, Node)>, AppError> {
         let mut db = self.db.clone();
         let rows = NodeRun::filter_by_run_id(run.uuid)
             .filter(NodeRun::fields().revision().le(run.revision))

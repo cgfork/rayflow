@@ -9,17 +9,18 @@ license.workspace = true
 embed-ui = ["dep:rust-embed", "dep:mime_guess"]
 
 [dependencies]
+autopilot = { workspace = true }
+rayflow-api = { workspace = true }
+rayflow-core = { workspace = true }
+workflow = { workspace = true }
+coordinator = { workspace = true, features = ["mysql"] }
 rust-embed = { version = "8", optional = true, features = ["debug-embed"] }
 mime_guess = { version = "2", optional = true }
 catalog = { workspace = true, features = ["s3"] }
 metrics = { workspace = true }
-event = { workspace = true }
 axum = { workspace = true }
 fastrand = { workspace = true }
 config = { workspace = true }
-runtime = { workspace = true }
-scheduler = { workspace = true }
-graph = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -40,4 +41,5 @@ sha2 = "0.10"
 subtle = "2"
 
 [dev-dependencies]
+pilot = { path = "../pilot" }
 tower = { version = "0.5", features = ["util"] }

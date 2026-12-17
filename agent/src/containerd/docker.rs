@@ -14,10 +14,11 @@ use bollard::{
     },
 };
 use futures_util::{Stream, StreamExt};
-use graph::gpu::is_qualified_cdi_device;
 use jiff::Timestamp;
+use rayflow_core::scheduler::domain::Job;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use workflow::is_qualified_cdi_device;
 
 use crate::{Usage, errors::Error};
 
@@ -47,7 +48,7 @@ pub struct DockerSpec {
     #[serde(default)]
     pub working_dir: Option<String>,
     /// CPU limit in whole cores; zero leaves the Docker CPU limit unset.
-    pub cpu_cores: u32,
+    pub cpu_millicores: u64,
     /// Memory limit in bytes; zero leaves the Docker memory limit unset.
     pub memory_bytes: u64,
     /// GPU memory reserved by the scheduler, in bytes.
@@ -57,49 +58,55 @@ pub struct DockerSpec {
     pub assigned_gpu_cdi_device: Option<String>,
 }
 
-impl TryFrom<&scheduler::Job> for DockerSpec {
+impl TryFrom<&Job> for DockerSpec {
     type Error = Error;
 
-    fn try_from(job: &scheduler::Job) -> Result<Self, Self::Error> {
-        let config = job.node_config.get().as_ref().ok_or(Error::MissingConfig)?;
+    fn try_from(job: &Job) -> Result<Self, Self::Error> {
+        let config = job.config.as_ref().ok_or(Error::MissingConfig)?;
         let image = config
-            .config
             .get("image")
             .and_then(serde_json::Value::as_str)
             .filter(|image| !image.trim().is_empty())
             .ok_or(Error::MissingImage)?;
         Ok(Self {
             files: Vec::new(),
-            name: container_name(job.uuid),
+            name: container_name(job.id),
             image: image.to_owned(),
             command: config
-                .config
                 .get("command")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
             env: config
-                .config
                 .get("env")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
             working_dir: config
-                .config
                 .get("working_dir")
                 .cloned()
                 .map(serde_json::from_value)
                 .transpose()?,
-            cpu_cores: job.required_cpu_cores,
+            cpu_millicores: job.required_cpu_millicores,
             memory_bytes: job.required_memory_bytes,
             gpu_memory_bytes: job.required_gpu_memory_bytes,
-            assigned_gpu_cdi_device: job.assigned_gpu_cdi_device.clone(),
+            assigned_gpu_cdi_device: job.assigned_gpu_cde_device.clone(),
         })
     }
 }
 
 impl DockerSpec {
     fn create_body(&self, gpu_cdi_devices: &[String]) -> Result<ContainerCreateBody, Error> {
+        let cpu = self
+            .cpu_millicores
+            .checked_mul(1_000_000)
+            .and_then(|value| i64::try_from(value).ok())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "CPU limit exceeds Docker NanoCPUs",
+                )
+            })?;
         let memory = i64::try_from(self.memory_bytes).map_err(|error| {
             Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
         })?;
@@ -145,8 +152,7 @@ impl DockerSpec {
             working_dir: self.working_dir.clone(),
             host_config: Some(HostConfig {
                 mounts,
-                nano_cpus: (self.cpu_cores > 0)
-                    .then_some(i64::from(self.cpu_cores) * 1_000_000_000),
+                nano_cpus: (cpu > 0).then_some(cpu),
                 memory: (memory > 0).then_some(memory),
                 device_requests,
                 ..Default::default()
@@ -399,13 +405,13 @@ impl Containerd for DockerContainerd {
         "docker"
     }
 
-    fn spec<'a>(&'a self, job: &'a scheduler::Job) -> Result<Self::Spec<'a>, Error> {
+    fn spec<'a>(&'a self, job: &'a Job) -> Result<Self::Spec<'a>, Error> {
         DockerSpec::try_from(job)
     }
 
     fn spec_with_files<'a, 'files>(
         &'a self,
-        job: &'a scheduler::Job,
+        job: &'a Job,
         files: impl IntoIterator<Item = &'files DockerFile>,
     ) -> Result<Self::Spec<'a>, Error> {
         let mut spec = self.spec(job)?;
@@ -497,7 +503,7 @@ mod tests {
         let spec: DockerSpec = serde_json::from_value(json!({
             "name": "test",
             "image": "fixture",
-            "cpu_cores": 0,
+            "cpu_millicores": 0,
             "memory_bytes": 0,
             "env": ["KEEP=one=two", "ASSET_DIR=/old"],
             "files": [
@@ -540,38 +546,33 @@ mod tests {
 
     #[test]
     fn requests_only_the_assigned_cdi_gpu_for_each_job() {
-        let task = event::task::Task::new(Uuid::nil(), Uuid::nil(), Uuid::nil(), 1);
-        let mut job = scheduler::Job::new(&task, Uuid::nil(), Uuid::nil(), Uuid::nil());
         let now = Timestamp::now();
         let gpu_memory_bytes = 8 * 1024 * 1024 * 1024;
-        job.required_cpu_cores = 1;
-        job.required_memory_bytes = 64 * 1024 * 1024;
-        job.required_gpu_memory_bytes = gpu_memory_bytes;
-        job.node_config = Some(scheduler::actuator::NodeConfig {
-            id: 1,
-            uuid: Uuid::nil(),
-            node_id: Uuid::nil(),
+        let mut job = Job {
+            id: Uuid::nil(),
+            graph_id: Uuid::nil(),
             version: 1,
-            name: "default".into(),
-            annotation_match: String::new(),
-            config: json!({ "image": "fixture" }),
-            lease: Some(30_000),
-            required_cpu_cores: job.required_cpu_cores,
-            required_memory_bytes: job.required_memory_bytes,
+            node_id: Uuid::nil(),
+            task_id: Uuid::nil(),
+            spec: "1c256m1x8gv".into(),
+            priority: 0,
+            status: rayflow_core::scheduler::db::Status::Polled,
+            config: Some(json!({"image": "fixture"})),
+            required_cpu_millicores: 1000,
+            required_memory_bytes: 64 * 1024 * 1024,
             required_gpu_memory_bytes: gpu_memory_bytes,
+            assigned_gpu_cde_device: None,
+            expired_at: None,
             created_at: now,
             updated_at: now,
-            created_by: "test".into(),
-            updated_by: "test".into(),
-        })
-        .into();
+        };
 
         let devices = [
             String::from("vendor.example/gpu=GPU-00:01"),
             String::from("vendor.example/gpu=1"),
         ];
         for device in &devices {
-            job.assigned_gpu_cdi_device = Some(device.clone());
+            job.assigned_gpu_cde_device = Some(device.clone());
             let spec = DockerSpec::try_from(&job).unwrap();
             let host_config = spec.create_body(&devices).unwrap().host_config.unwrap();
             assert_eq!(host_config.memory, Some(64 * 1024 * 1024));
@@ -582,14 +583,14 @@ mod tests {
             );
         }
 
-        job.assigned_gpu_cdi_device = Some("vendor.example/gpu=unconfigured".into());
+        job.assigned_gpu_cde_device = Some("vendor.example/gpu=unconfigured".into());
         let spec = DockerSpec::try_from(&job).unwrap();
         assert!(matches!(
             spec.create_body(&devices),
             Err(Error::Provider(_))
         ));
 
-        job.assigned_gpu_cdi_device = None;
+        job.assigned_gpu_cde_device = None;
         let spec = DockerSpec::try_from(&job).unwrap();
         assert_eq!(spec.gpu_memory_bytes, gpu_memory_bytes);
         assert!(matches!(

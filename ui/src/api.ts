@@ -63,11 +63,14 @@ export function useRemote<T>(
   return { data: result.path === path ? result.data : undefined, error: result.path === path ? result.error : undefined, loading, refresh };
 }
 
-export function usePaged<T>(path: string | null) {
+export function usePaged<T>(
+  path: string | null,
+  request: (path: string, options: RequestInit) => Promise<Page<T>> = api<Page<T>>,
+) {
   const [navigation, setNavigation] = useState<{ path: string | null; cursors: (number | undefined)[] }>({ path, cursors: [undefined] });
   const cursors = navigation.path === path ? navigation.cursors : [undefined];
   const before = cursors[cursors.length - 1];
-  const result = useRemote<Page<T>>(path === null ? null : `${path}${path.includes('?') ? '&' : '?'}limit=50${before === undefined ? '' : `&before=${before}`}`);
+  const result = useRemote<Page<T>>(path === null ? null : `${path}${path.includes('?') ? '&' : '?'}limit=50${before === undefined ? '' : `&before=${before}`}`, request);
   return { ...result, page: cursors.length,
     next: () => { if (result.data?.next_cursor != null) setNavigation({ path, cursors: [...cursors, result.data.next_cursor] }); },
     previous: () => setNavigation({ path, cursors: cursors.slice(0, -1) }),

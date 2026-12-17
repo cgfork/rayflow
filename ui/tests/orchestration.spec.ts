@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { fromDag, toDag } from '../src/graphApi';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import type { AssetTransfer, AssetVersion, Catalog, Graph, GraphNode, PrepareAssetResponse, PublishedAsset, Run } from '../src/types';
 
@@ -48,10 +49,10 @@ async function mockGraphs(page: Page) {
   await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
   await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route(`**${api}/health`, (route) => route.fulfill({ body: 'ok' }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, report, telemetry], next_cursor: cursor } }));
-  await page.route(`**${api}/graph_drafts?limit=50&before=${cursor}`, (route) => route.fulfill({ json: { items: [history], next_cursor: null } }));
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup], next_cursor: publishedCursor } }));
-  await page.route(`**${api}/graphs?limit=50&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [firstCleanup], next_cursor: null } }));
+  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, report, telemetry].map(toDag), next_cursor: cursor } }));
+  await page.route(`**${api}/graph_drafts?limit=50&before=${cursor}`, (route) => route.fulfill({ json: { items: [history].map(toDag), next_cursor: null } }));
+  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: publishedCursor } }));
+  await page.route(`**${api}/graphs?limit=50&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [firstCleanup].map(toDag), next_cursor: null } }));
 }
 
 function draftTable(page: Page) {
@@ -114,7 +115,7 @@ test('Ready to publish has equal spacing above and below on desktop and mobile',
   const desktop = { width: 1440, height: 1400 };
   await page.setViewportSize(desktop);
   await mockGraphs(page);
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => route.fulfill({ json: report }));
+  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => route.fulfill({ json: toDag(report) }));
   await page.goto(home);
   await draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click();
 
@@ -156,12 +157,12 @@ test('CEL annotation overrides can be added, edited, saved, and removed before p
   let draft: Graph = { ...report, nodes: [{ ...node, settings: { ...node.settings, overrides: { legacy: existing } } }] };
   let published: Graph | undefined;
   await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = route.request().postDataJSON().graph;
-    return route.fulfill({ json: draft });
+    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+    return route.fulfill({ json: toDag(draft) });
   });
   await page.route(`**${api}/graphs/${report.id}/publish`, (route) => {
     published = { ...draft, version: 1 };
-    return route.fulfill({ status: 201, json: published });
+    return route.fulfill({ status: 201, json: toDag(published) });
   });
 
   await page.goto(home);
@@ -224,8 +225,8 @@ test('Docker configuration code editor marks syntax errors and saves a JSON obje
   await mockGraphs(page);
   let draft = report;
   await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = route.request().postDataJSON().graph;
-    return route.fulfill({ json: draft });
+    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+    return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
   await draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -261,8 +262,8 @@ test('Node Properties saves Docker arguments and environment entries from the fo
   const config = { ...node.settings.config, env: ['DISABLE_FROM_IMAGE', 'MODE=old'], working_dir: '/app' };
   let draft: Graph = { ...report, nodes: [{ ...node, settings: { ...node.settings, config } }] };
   await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = route.request().postDataJSON().graph;
-    return route.fulfill({ json: draft });
+    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+    return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
   await draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -302,8 +303,8 @@ test('The draft editor saves output kinds and converts legacy multi-file JSON', 
   await mockGraphs(page);
   let draft = report;
   await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = route.request().postDataJSON().graph;
-    return route.fulfill({ json: draft });
+    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+    return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
   await draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click();
@@ -411,8 +412,8 @@ test('The browser uploads a shared asset to RustFS and pins it on a node', async
     body: script,
   }));
   await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = route.request().postDataJSON().graph;
-    return route.fulfill({ json: draft });
+    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+    return route.fulfill({ json: toDag(draft) });
   });
 
   await page.goto('/#/assets');
@@ -502,10 +503,10 @@ test('Audit names resolve historical users while preserving the stored identitie
   await mockGraphs(page);
   await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: true, providers: [] } }));
   await page.route(`**${api}/auth/me`, (route) => route.fulfill({ json: reviewer }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [draft, otherDraft], next_cursor: null } }));
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [published], next_cursor: null } }));
+  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [draft, otherDraft].map(toDag), next_cursor: null } }));
+  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [published].map(toDag), next_cursor: null } }));
   const draftPath = `**${api}/graphs/${draft.id}/draft`;
-  await page.route(draftPath, (route) => route.fulfill({ json: draft }));
+  await page.route(draftPath, (route) => route.fulfill({ json: toDag(draft) }));
   const batches: { method: string; ids: string[] }[] = [];
   await page.route(`**${api}/users/resolve`, (route) => {
     const request = route.request();
@@ -530,7 +531,7 @@ test('Audit names resolve historical users while preserving the stored identitie
     page.getByRole('button', { name: 'Save draft' }).click(),
   ]);
   expect(save.method()).toBe('PUT');
-  expect(save.postDataJSON()).toMatchObject({ actor: reviewer.id, graph: draft });
+  expect(save.postDataJSON()).toMatchObject({ actor: reviewer.id, graph: toDag(draft) });
   await expect(page.getByText('Draft saved.', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Back to workflows' }).click();
   await page.getByRole('button', { name: 'Published versions', exact: true }).click();
@@ -587,7 +588,7 @@ test('Search, sorting, and favorites apply to the current page', async ({ page }
 test('Draft rows open the selected workflow and keep New workflow available', async ({ page }) => {
   await mockGraphs(page);
   const draftPath = `**${api}/graphs/${report.id}/draft`;
-  await page.route(draftPath, (route) => route.fulfill({ json: report }));
+  await page.route(draftPath, (route) => route.fulfill({ json: toDag(report) }));
   await page.goto(home);
 
   const [request] = await Promise.all([
@@ -635,17 +636,17 @@ test('Draft rows open the selected workflow and keep New workflow available', as
 test('Published lists each version and Edit starts a draft from the selected version', async ({ page }) => {
   await mockGraphs(page);
   const ingestVersions = `**${api}/graphs?graph_id=${ingest.id}&limit=50`;
-  await page.route(ingestVersions, (route) => route.fulfill({ json: { items: [ingestVersion], next_cursor: null } }));
+  await page.route(ingestVersions, (route) => route.fulfill({ json: { items: [ingestVersion].map(toDag), next_cursor: null } }));
   const draftPath = `**${api}/graphs/${cleanup.id}/draft`;
   const existingDraft = { ...cleanup, name: 'Current cleanup draft' };
   const draftRequests: string[] = [];
   await page.route(draftPath, (route) => {
     const request = route.request();
     draftRequests.push(request.method());
-    return route.fulfill({ json: request.method() === 'PUT' ? request.postDataJSON().graph : existingDraft });
+    return route.fulfill({ json: request.method() === 'PUT' ? request.postDataJSON().graph : toDag(existingDraft) });
   });
   const versionPath = `**${api}/graphs/${olderCleanup.id}?version=${olderCleanup.version}`;
-  await page.route(versionPath, (route) => route.fulfill({ json: olderCleanup }));
+  await page.route(versionPath, (route) => route.fulfill({ json: toDag(olderCleanup) }));
   await page.goto(home);
 
   await draftRow(page, ingest.name).getByRole('button', { name: 'Favorite workflow' }).click();
@@ -717,7 +718,7 @@ test('Published lists each version and Edit starts a draft from the selected ver
     page.getByRole('button', { name: 'Save draft' }).click(),
   ]);
   expect(save.method()).toBe('PUT');
-  expect(save.postDataJSON()).toMatchObject({ graph: olderCleanup });
+  expect(save.postDataJSON()).toMatchObject({ graph: toDag(olderCleanup) });
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
   expect(draftRequests).toEqual(['PUT']);
   await page.getByRole('button', { name: 'Dismiss message' }).click();
@@ -738,13 +739,12 @@ test('Diff shows node and connection changes on the canvas and their before and 
       config: { image: 'alpine' }, resource: { cpu_cores: 1, memory_bytes: 512 }, timeout: '10s',
       overrides: { fast: { timeout: '5s' } },
     },
-    inputs: [{ file_name: 'inventory.json', source: 'Load inventory.inventory.json', required: true, format: null }],
+    inputs: [{ file_name: 'inventory.json', source: 'Load inventory.inventory.json' }],
   };
   const afterPlan: GraphNode = {
     ...beforePlan,
     name: 'Plan cleanup',
     settings: { config: { image: 'alpine', command: ['run'] }, resource: { cpu_cores: 2, memory_bytes: 1024, gpu_memory_bytes: 4294967296 }, timeout: '20s' },
-    inputs: [{ ...beforePlan.inputs[0], required: false }],
     outputs: [{ file_name: 'summary.txt', kind: 'File' }],
   };
   const before: Graph = {
@@ -756,9 +756,9 @@ test('Diff shows node and connection changes on the canvas and their before and 
     edges: [[load.id, plan.id], [load.id, review.id], [review.id, plan.id], [plan.id, archive.id]],
   };
   const versions = `**${api}/graphs?graph_id=${cleanup.id}&limit=50`;
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [after], next_cursor: null } }));
-  await page.route(versions, (route) => route.fulfill({ json: { items: [after], next_cursor: publishedCursor } }));
-  await page.route(`${versions}&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [before], next_cursor: null } }));
+  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: null } }));
+  await page.route(versions, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: publishedCursor } }));
+  await page.route(`${versions}&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [before].map(toDag), next_cursor: null } }));
   const path = `**${api}/graphs/${after.id}/diff?from_version=${before.version}&version=${after.version}`;
   const requests: string[] = [];
   await page.route(path, (route) => {
@@ -772,19 +772,13 @@ test('Diff shows node and connection changes on the canvas and their before and 
           node_diffs: [[plan.id, [
             { field: 'name', change: [beforePlan.name, afterPlan.name] },
             { field: 'settings', change: [
-              { field: 'config', change: [beforePlan.settings.config, afterPlan.settings.config] },
-              { field: 'resource', change: [
-                { field: 'cpu_cores', change: [1, 2] },
-                { field: 'memory_bytes', change: [512, 1024] },
-                { field: 'gpu_memory_bytes', change: [null, 4294967296] },
+              { field: 'config', change: [
+                { ...beforePlan.settings.config, cpu_millicores: 1000, memory_bytes: 512, gpu_memory_bytes: null, timeout: '10000ms' },
+                { ...afterPlan.settings.config, cpu_millicores: 2000, memory_bytes: 1024, gpu_memory_bytes: 4294967296, timeout: '20000ms' },
               ] },
-              { field: 'timeout', change: ['10s', '20s'] },
-              { field: 'overrides', change: [
-                { name: 'fast', before: { timeout: '5s' }, after: null },
-              ] },
+              { field: 'overrides', change: [{ name: 'fast', before: { timeout: '5000ms' } }] },
             ] },
-            { field: 'inputs', change: [{ kind: 'changed', index: 0, changes: [{ field: 'required', change: [true, false] }] }] },
-            { field: 'outputs', change: [{ kind: 'added', index: 0, value: afterPlan.outputs[0] }] },
+            { field: 'outputs', change: [{ kind: 'added', index: 0, value: { name: 'summary.txt', kind: 'File' } }] },
           ]]],
           node_miss: [archive.id],
           node_over: [obsolete.id],
@@ -840,14 +834,14 @@ test('Diff shows node and connection changes on the canvas and their before and 
   const config = nodeChanges.getByRole('row', { name: /Settings · Configuration/ }).getByRole('cell');
   await expect(config.first()).toContainText('"image": "alpine"');
   await expect(config.last()).toContainText('"command":');
-  await expect(nodeChanges.getByRole('row', { name: /Settings · CPU cores/ }).getByRole('cell')).toHaveText(['1', '2']);
-  await expect(nodeChanges.getByRole('row', { name: /Settings · Memory/ }).getByRole('cell')).toHaveText(['512', '1024']);
-  await expect(nodeChanges.getByRole('row', { name: /Settings · GPU memory/ }).getByRole('cell')).toHaveText(['—', '4294967296']);
-  await expect(nodeChanges.getByRole('row', { name: /Settings · Timeout/ }).getByRole('cell')).toHaveText(['10s', '20s']);
+  await expect(config.first()).toContainText('"cpu_millicores": 1000');
+  await expect(config.last()).toContainText('"cpu_millicores": 2000');
+  await expect(config.last()).toContainText('"memory_bytes": 1024');
+  await expect(config.last()).toContainText('"gpu_memory_bytes": 4294967296');
+  await expect(config.last()).toContainText('"timeout": "20000ms"');
   const override = nodeChanges.getByRole('row', { name: /Settings · Override · fast/ }).getByRole('cell');
-  await expect(override.first()).toContainText('"timeout": "5s"');
+  await expect(override.first()).toContainText('"timeout": "5000ms"');
   await expect(override.last()).toHaveText('—');
-  await expect(nodeChanges.getByRole('row', { name: /Input 1 · Required/ }).getByRole('cell')).toHaveText(['true', 'false']);
   await expect(nodeChanges.getByRole('row', { name: /Output 1 · Added/ })).toContainText('summary.txt');
 
   await removedNode.focus();
@@ -877,8 +871,8 @@ test('Diff shows node and connection changes on the canvas and their before and 
 test('Diff can compare another workflow and retry a failed comparison', async ({ page }) => {
   await mockGraphs(page);
   const base = { ...cleanup, id: ingestVersion.id, name: ingestVersion.name };
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, base], next_cursor: null } }));
-  await page.route(`**${api}/graphs?graph_id=${cleanup.id}&limit=50`, (route) => route.fulfill({ json: { items: [cleanup], next_cursor: null } }));
+  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, base].map(toDag), next_cursor: null } }));
+  await page.route(`**${api}/graphs?graph_id=${cleanup.id}&limit=50`, (route) => route.fulfill({ json: { items: [cleanup].map(toDag), next_cursor: null } }));
   const path = `**${api}/graphs/${cleanup.id}/diff?from_version=${base.version}&version=${cleanup.version}&from_graph_id=${base.id}`;
   const names = Object.fromEntries(cleanup.nodes.map(({ id, name }) => [id, name]));
   let requests = 0;
@@ -909,7 +903,7 @@ test('Diff can compare another workflow and retry a failed comparison', async ({
 test('Draft Runtime opens runs for its workflow without starting one', async ({ page }) => {
   await mockGraphs(page);
   const draft = { ...cleanup, version: 0 };
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, draft], next_cursor: null } }));
+  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, draft].map(toDag), next_cursor: null } }));
   const run: Run = {
     id: 58,
     uuid: 'ac000001-0000-4000-8000-000000000000',
@@ -925,8 +919,8 @@ test('Draft Runtime opens runs for its workflow without starting one', async ({ 
   const runCursor = 57;
   const filtered = `**${api}/runs?graph_id=${cleanup.id}&limit=50`;
   const filteredNext = `${filtered}&before=${runCursor}`;
-  await page.route(`**${api}/graphs/${cleanup.id}`, (route) => route.fulfill({ json: cleanup }));
-  await page.route(`**${api}/graphs?limit=200`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup], next_cursor: null } }));
+  await page.route(`**${api}/graphs/${cleanup.id}`, (route) => route.fulfill({ json: toDag(cleanup) }));
+  await page.route(`**${api}/graphs?limit=200`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: null } }));
   await page.route(filtered, (route) => route.fulfill({ json: { items: [run], next_cursor: runCursor } }));
   await page.route(filteredNext, (route) => route.fulfill({ json: { items: [earlierRun], next_cursor: null } }));
   await page.route(`**${api}/runs?limit=50`, (route) => route.fulfill({ json: { items: [unrelated, run, earlierRun], next_cursor: null } }));

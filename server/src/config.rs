@@ -139,6 +139,8 @@ impl Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageConfigError {
+    #[error("invalid credential expiry: {0}")]
+    CredentialExpiry(jiff::Error),
     #[error(transparent)]
     S3(#[from] catalog::s3::ConfigError),
     #[error("storage.bucket must be an S3 bucket name")]
@@ -218,26 +220,29 @@ impl StorageConfig {
         &self,
         db: toasty::Db,
     ) -> Result<impl ObjectStorage<Err: Send + Sync + 'static> + use<>, StorageConfigError> {
-        Ok(self.signer().build(db)?)
+        Ok(self.signer()?.build(db)?)
     }
 
-    fn signer(&self) -> S3Config {
+    fn signer(&self) -> Result<S3Config, StorageConfigError> {
         let mut config = S3Config::new(
             &self.endpoint,
             Credentials::new(
                 &self.access_key,
                 &self.secret_key,
                 self.session_token.clone(),
-                self.credential_expiry.map(Into::into),
+                self.credential_expiry
+                    .map(std::time::SystemTime::try_from)
+                    .transpose()
+                    .map_err(StorageConfigError::CredentialExpiry)?,
                 "rayflow-server",
             ),
         );
         config.region = self.region.clone();
-        config
+        Ok(config)
     }
 
     pub fn validate(&self) -> Result<(), StorageConfigError> {
-        self.signer().validate()?;
+        self.signer()?.validate()?;
         if self.bucket.is_empty()
             || !self
                 .bucket

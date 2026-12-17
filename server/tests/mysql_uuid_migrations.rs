@@ -1,9 +1,9 @@
 //! Historical DDL and migration checkpoints require SQL outside current models.
 
-use runtime::command::NodeRun;
-use scheduler::{
-    Job,
-    actuator::{NodeConfig, RunConfig, Status},
+use rayflow_core::{
+    execution::db::{NodeRun, RunConfig},
+    scheduler::db::{Job, NodeConfig, Status},
+    toastyext::util::columns,
 };
 use server::migration::{MIGRATIONS, initialize};
 use toasty::{Db, migration::MigrationSet, sql, stmt::Value};
@@ -102,16 +102,14 @@ async fn assert_migrated(db: &mut Db) {
     assert_eq!(run_config.annotation.0["label"], "original");
     assert_eq!(node_config.config["image"], "example");
     assert_eq!(node_config.name, "default");
-    assert_eq!(node_config.required_gpu_memory_bytes, 0);
+    assert!(node_config.config["gpu_memory_bytes"].is_null());
     assert_eq!(run_config.created_by, "creator");
     assert_eq!(run_config.updated_by, "updater");
     assert_eq!(node_config.created_by, "creator");
     assert_eq!(node_config.updated_by, "updater");
     assert_eq!(node_run.uuid, NODE_RUN_UUID);
     assert_eq!(job.uuid, JOB_UUID);
-    assert_eq!(job.node_run_id, NODE_RUN_UUID);
-    assert_eq!(job.node_config_id, node_config.uuid);
-    assert_eq!(job.run_config_id, run_config.uuid);
+    assert_job_refs(db, job.id, node_config.uuid, run_config.uuid).await;
     assert_eq!(job.status, Status::Succeeded);
     assert_eq!(job.required_gpu_memory_bytes, 0);
     assert_eq!(job.assigned_gpu_cdi_device, None);
@@ -122,6 +120,23 @@ async fn assert_migrated(db: &mut Db) {
     assert_eq!(indexes.len(), 3);
 }
 
+async fn assert_job_refs(db: &mut Db, id: u64, node_config_id: Uuid, run_config_id: Uuid) {
+    let mut rows =
+        sql::query("SELECT node_run_id, node_config_id, run_config_id FROM job WHERE id = ?")
+            .bind(id)
+            .column_types([const { toasty::stmt::Type::String }; 3])
+            .exec(db)
+            .await
+            .unwrap();
+    let [node, config, run] = columns(rows.pop().unwrap()).unwrap();
+    assert_eq!(String::try_from(node).unwrap(), NODE_RUN_UUID.to_string());
+    assert_eq!(
+        String::try_from(config).unwrap(),
+        node_config_id.to_string()
+    );
+    assert_eq!(String::try_from(run).unwrap(), run_config_id.to_string());
+}
+
 #[tokio::test]
 async fn initialization_creates_a_fresh_database_and_skips_completed_migrations() {
     let Some(url) = database_url() else { return };
@@ -129,7 +144,7 @@ async fn initialization_creates_a_fresh_database_and_skips_completed_migrations(
     assert_eq!(first.applied(), MIGRATIONS.migrations().len());
     assert_eq!(first.skipped(), 0);
     let mut db = connect(url.as_str()).await;
-    let columns = sql::query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'job' AND DATA_TYPE = 'char' AND CHARACTER_MAXIMUM_LENGTH = 36 AND IS_NULLABLE = 'NO' AND COLUMN_NAME IN ('node_run_id', 'node_config_id', 'run_config_id')")
+    let columns = sql::query("SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'job' AND DATA_TYPE = 'char' AND CHARACTER_MAXIMUM_LENGTH = 36 AND IS_NULLABLE = 'YES' AND COLUMN_NAME IN ('node_run_id', 'node_config_id', 'run_config_id')")
         .exec(&mut db).await.unwrap();
     assert_eq!(columns.len(), 3);
     let second = initialize(url.as_str()).await.unwrap();
@@ -157,16 +172,17 @@ async fn job_artifact_migration_preserves_prepared_result_catalogs() {
         .await
         .unwrap();
 
-    assert_eq!(
-        initialize(&url).await.unwrap().applied(),
-        MIGRATIONS.migrations().len() - 23
-    );
+    let rename = MigrationSet::new(&MIGRATIONS.migrations()[23..24]);
+    assert_eq!(rename.apply(&db).await.unwrap().applied(), 1);
     // Simulate the ALTER committing before its migration ID is recorded.
     sql::statement("DELETE FROM __toasty_migrations WHERE id = 24")
         .exec(&mut db)
         .await
         .unwrap();
-    assert_eq!(initialize(&url).await.unwrap().applied(), 1);
+    assert_eq!(
+        initialize(&url).await.unwrap().applied(),
+        MIGRATIONS.migrations().len() - 23
+    );
     let preserved = sql::query("SELECT id FROM job_artifact WHERE job_uuid = ? AND filename = 'result.json' AND agent_id = ? AND catalog_uuid = ?")
         .bind(JOB_UUID).bind(owner).bind(catalog).column_types([toasty::stmt::Type::U64])
         .exec(&mut db).await.unwrap();
@@ -326,7 +342,7 @@ async fn gpu_selector_migration_removes_requirements_and_keeps_claim_assignments
     sql::statement("UPDATE job SET required_gpu_memory_bytes = ?, required_gpu_cdi_device = ?, assigned_gpu_cdi_device = ? WHERE id = 44")
         .bind(GPU_MEMORY).bind(CDI_DEVICE).bind(CDI_DEVICE).exec(&mut db).await.unwrap();
 
-    assert_eq!(initialize(&url).await.unwrap().applied(), 1);
+    assert_eq!(initialize(&url).await.unwrap().applied(), 2);
     sql::statement("DELETE FROM __toasty_migrations WHERE id = 31")
         .exec(&mut db)
         .await
@@ -338,7 +354,7 @@ async fn gpu_selector_migration_removes_requirements_and_keeps_claim_assignments
     assert!(columns.is_empty());
     let config = NodeConfig::filter_by_id(22).get(&mut db).await.unwrap();
     let job = Job::filter_by_id(44).get(&mut db).await.unwrap();
-    assert_eq!(config.required_gpu_memory_bytes, GPU_MEMORY);
+    assert_eq!(config.config["gpu_memory_bytes"], GPU_MEMORY);
     assert_eq!(job.required_gpu_memory_bytes, GPU_MEMORY);
     assert_eq!(job.assigned_gpu_cdi_device.as_deref(), Some(CDI_DEVICE));
     cleanup(&url, &mut db).await;
@@ -401,7 +417,7 @@ async fn uuid_migration_maps_absent_optional_configs_to_nil() {
         return;
     };
     for (id, node_config_id, run_config_id) in [(45_u64, 22_u64, 0_u64), (46, 0, 33), (47, 0, 0)] {
-        sql::statement("INSERT INTO job (id, uuid, task_id, run_id, node_run_id, node_config_id, run_config_id) VALUES (?, ?, ?, ?, 11, ?, ?)")
+        sql::statement("INSERT INTO job (id, uuid, task_id, run_id, node_run_id, node_config_id, run_config_id, status) VALUES (?, ?, ?, ?, 11, ?, ?, 'Succeeded')")
             .bind(id).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(node_config_id).bind(run_config_id)
             .exec(&mut db).await.unwrap();
     }
@@ -415,10 +431,7 @@ async fn uuid_migration_maps_absent_optional_configs_to_nil() {
         (46, Uuid::nil(), run_config.uuid),
         (47, Uuid::nil(), Uuid::nil()),
     ] {
-        let job = Job::filter_by_id(id).get(&mut db).await.unwrap();
-        assert_eq!(job.node_run_id, NODE_RUN_UUID);
-        assert_eq!(job.node_config_id, node_config_id);
-        assert_eq!(job.run_config_id, run_config_id);
+        assert_job_refs(&mut db, id, node_config_id, run_config_id).await;
     }
     assert_eq!(timestamps(&mut db).await, existing_timestamps);
     assert_eq!(initialize(&url).await.unwrap().applied(), 0);

@@ -17,8 +17,6 @@ pub use app::App;
 pub use config::Config;
 pub use metrics::Metrics as PrometheusMetrics;
 
-use ::graph::GraphStore;
-use ::graph::types::DAG;
 use axum::extract::{MatchedPath, State};
 use axum::http::Request;
 use axum::middleware::{self, Next};
@@ -26,23 +24,25 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::{Extension, Router, response::IntoResponse};
 use metrics::{HttpMetrics, Metrics, PROMETHEUS_CONTENT_TYPE};
+use rayflow_core::graph::GraphStore;
+use rayflow_core::graph::domain::dag::DAG;
 use std::sync::Arc;
 use toasty::schema::Model;
 use uuid::Uuid;
 
 /// Registers catalog, graph, runtime, scheduling, and authentication models.
 pub fn models() -> toasty::ModelSet {
-    let mut models = scheduler::models();
-    for model in scheduler::agent_registry::models() {
+    let mut models = rayflow_core::models();
+    for model in autopilot::models() {
+        models.add(model);
+    }
+    for model in coordinator::mysql::models() {
         models.add(model);
     }
     models.add(auth::Session::schema());
     models.add(auth::LoginFlow::schema());
     models.add(auth::UserRecord::schema());
     models.add(app::job_artifact::JobArtifact::schema());
-    for model in ::graph::models() {
-        models.add(model);
-    }
     for model in catalog::models() {
         models.add(model);
     }

@@ -20,17 +20,16 @@ use agent::{
     settings::Settings,
 };
 use axum::{Json, Router, routing::post};
-use event::task::Task;
 use futures_util::{FutureExt, Stream, StreamExt, stream};
-use graph::{
-    GraphStore, Page, PageRequest,
-    types::{AssetRef, DAG, Kind, Node, NodeSettings, Output},
-};
 use jiff::Timestamp;
-use runtime::command::{NodeRun, Run};
-use scheduler::{
-    GpuDevice, Job, ResourceCapacity,
-    actuator::{NodeConfig, Status},
+use rayflow_api::agent::{GpuDevice, ResourceCapacity};
+use rayflow_core::{
+    graph::{
+        Asset, GraphStore, Kind, Output,
+        domain::{dag::DAG, node::Node, settings::NodeSettings},
+    },
+    pagination::{Page, PageRequest},
+    scheduler::{db::Status, domain::Job},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -68,8 +67,6 @@ struct Workflow {
     _root: TempDir,
     settings: Settings,
     graph: Graphs,
-    run: Run,
-    node_run: NodeRun,
 }
 
 impl Workflow {
@@ -84,39 +81,16 @@ impl Workflow {
                 memory_bytes: 128 * 1024 * 1024,
             },
         );
-        let now = Timestamp::now();
-        let run = Run {
-            id: 1,
-            uuid: Uuid::new_v4(),
-            data_id: Uuid::new_v4(),
-            graph_id: Uuid::new_v4(),
-            version: 4,
-            revision: 2,
-            created_at: now,
-            updated_at: now,
-        };
-        let node_run = NodeRun {
-            id: 1,
-            uuid: Uuid::new_v4(),
-            run_id: run.uuid,
-            data_id: run.data_id,
-            graph_id: run.graph_id,
-            version: run.version,
-            node_id: Uuid::new_v4(),
-            revision: run.revision,
-            status: "running".into(),
-            ineffective: 0,
-            created_at: now,
-            updated_at: now,
-            run: run.clone().into(),
-        };
+        let graph_id = Uuid::new_v4();
+        let node_id = Uuid::new_v4();
+        let version = 4;
         let graph = Graphs([
             DAG {
-                id: run.graph_id,
+                id: graph_id,
                 name: "agent-lifecycle".into(),
-                version: run.version,
+                version,
                 nodes: vec![Node {
-                    id: node_run.node_id,
+                    id: node_id,
                     name: "execute".into(),
                     node_type: "docker".into(),
                     assets: vec![],
@@ -124,7 +98,7 @@ impl Workflow {
                     inputs: vec![],
                     outputs: output
                         .then(|| Output {
-                            file_name: "result.txt".into(),
+                            name: "result.txt".into(),
                             kind: Kind::File,
                         })
                         .into_iter()
@@ -134,9 +108,9 @@ impl Workflow {
             },
             // The job uses its pinned version even after the node is removed.
             DAG {
-                id: run.graph_id,
+                id: graph_id,
                 name: "agent-lifecycle".into(),
-                version: run.version + 1,
+                version: version + 1,
                 ..DAG::default()
             },
         ]);
@@ -144,49 +118,30 @@ impl Workflow {
             _root: root,
             settings,
             graph,
-            run,
-            node_run,
         }
     }
 
     fn claim(&self, image: &str, command: &str) -> Job {
         let now = Timestamp::now();
-        let config = NodeConfig {
-            id: 1,
-            uuid: Uuid::new_v4(),
-            node_id: self.node_run.node_id,
-            version: self.run.version,
-            name: "default".into(),
-            annotation_match: String::new(),
-            config: json!({"image": image, "command": ["/bin/sh", "-c", command]}),
-            lease: Some(30_000),
-            required_cpu_cores: 1,
+        let graph = &self.graph.0[0];
+        Job {
+            id: Uuid::new_v4(),
+            graph_id: graph.id,
+            version: graph.version,
+            node_id: graph.nodes[0].id,
+            task_id: Uuid::new_v4(),
+            spec: "1c256m".into(),
+            priority: 0,
+            status: Status::Polled,
+            config: Some(json!({"image": image, "command": ["/bin/sh", "-c", command]})),
+            required_cpu_millicores: 1000,
             required_memory_bytes: 64 * 1024 * 1024,
             required_gpu_memory_bytes: 0,
+            assigned_gpu_cde_device: None,
+            expired_at: Some(now.checked_add(Duration::from_secs(30)).unwrap()),
             created_at: now,
             updated_at: now,
-            created_by: "test".into(),
-            updated_by: "test".into(),
-        };
-        let task = Task::new(
-            self.run.data_id,
-            self.run.graph_id,
-            self.node_run.node_id,
-            self.node_run.id,
-        );
-        let mut job = Job::new(&task, self.run.uuid, config.uuid, Uuid::new_v4());
-        job.node_run_id = self.node_run.uuid;
-        job.status = Status::Polled;
-        job.agent_id = Some(self.settings.id);
-        job.polled_at = Some(now);
-        job.expired_at = Some(now.checked_add(config.job_lease().unwrap()).unwrap());
-        job.required_cpu_cores = config.required_cpu_cores;
-        job.required_memory_bytes = config.required_memory_bytes;
-        job.required_gpu_memory_bytes = config.required_gpu_memory_bytes;
-        job.run = self.run.clone().into();
-        job.node_run = self.node_run.clone().into();
-        job.node_config = Some(config).into();
-        job
+        }
     }
 
     async fn open<C: Containerd>(&self, provider: C) -> JobManager<C, Graphs> {
@@ -455,12 +410,12 @@ async fn recover_job<C: Containerd>(manager: &JobManager<C, Graphs>, job_id: Uui
     let mut jobs = manager.recover().await.unwrap();
     assert_eq!(jobs.len(), 1);
     let job = jobs.pop().unwrap();
-    assert_eq!(job.uuid, job_id);
+    assert_eq!(job.id, job_id);
     job
 }
 
 #[tokio::test]
-async fn confirms_gpu_offers_immediately_and_starts_only_committed_jobs() {
+async fn starts_delivered_jobs_with_the_server_assigned_gpu() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let mut workflow = Workflow::new(false);
     workflow.settings.server_url = format!("http://{}", listener.local_addr().unwrap());
@@ -495,8 +450,7 @@ async fn confirms_gpu_offers_immediately_and_starts_only_committed_jobs() {
     let agent = Agentic::with_manager(manager);
     let mut job = workflow.claim("fixture-image", "true");
     job.required_gpu_memory_bytes = 1536;
-    job.assigned_gpu_cdi_device = Some("vendor.example/gpu=1".into());
-    let unconfirmed = Uuid::new_v4();
+    job.assigned_gpu_cde_device = Some("vendor.example/gpu=1".into());
 
     timeout(Duration::from_secs(5), async {
         tokio::select! {
@@ -506,41 +460,17 @@ async fn confirms_gpu_offers_immediately_and_starts_only_committed_jobs() {
                 assert!(initial.get("gpu_choices").is_none());
                 assert!(initial.get("wait_ms").is_none());
                 assert_eq!(initial["gpu_devices"], json!(workflow.settings.gpu_devices));
-                reply.send(json!({
-                    "jobs": [],
-                    "gpu_offers": {
-                        "jobs": [
-                            {"job_id": job.uuid, "required_gpu_memory_bytes": 1536},
-                            {"job_id": unconfirmed, "required_gpu_memory_bytes": 1024}
-                        ],
-                        "devices": workflow.settings.gpu_devices
-                    }
-                })).unwrap();
-
-                let (confirmation, reply) = received.recv().await.unwrap();
-                assert_eq!(confirmation["active_jobs"], json!([]));
-                assert_eq!(confirmation["wait_ms"], 0);
-                assert_eq!(
-                    confirmation["gpu_choices"],
-                    json!([
-                        {"job_id": job.uuid, "cdi_device": "vendor.example/gpu=1"},
-                        {"job_id": unconfirmed, "cdi_device": "vendor.example/gpu=0"}
-                    ])
-                );
-                assert_eq!(provider.0.lock().unwrap().creates, 0);
-                assert!(!workflow.job_dir(job.uuid).exists());
                 reply.send(json!({"jobs": [job]})).unwrap();
 
-                wait_for_file(&workflow.job_dir(job.uuid).join("usage/checkpoint.jsonl")).await;
+                wait_for_file(&workflow.job_dir(job.id).join("usage/checkpoint.jsonl")).await;
                 let state = provider.0.lock().unwrap();
                 assert_eq!(state.starts, 1);
-                assert_eq!(state.prepared[0].assigned_gpu_cdi_device, job.assigned_gpu_cdi_device);
-                assert!(!workflow.job_dir(unconfirmed).exists());
+                assert_eq!(state.prepared[0].assigned_gpu_cdi_device, job.assigned_gpu_cde_device);
             } => {}
         }
     })
     .await
-    .expect("agent did not confirm and start the GPU job immediately");
+    .expect("agent did not start the GPU job");
     server.abort();
 }
 
@@ -550,9 +480,9 @@ async fn mounts_job_asset_links_read_only_from_the_configured_root() {
     workflow.settings.asset_dir = workflow._root.path().join("asset-volume");
     let asset_id = Uuid::new_v4();
     let file_name = "scripts/main.lua";
-    workflow.graph.0[0].nodes[0].assets.push(AssetRef {
+    workflow.graph.0[0].nodes[0].assets.push(Asset {
         asset_id,
-        file_name: file_name.into(),
+        asset_name: file_name.into(),
     });
     let script = b"return 1";
     let cache = workflow
@@ -582,11 +512,11 @@ async fn mounts_job_asset_links_read_only_from_the_configured_root() {
         .settings
         .asset_dir
         .join("jobs")
-        .join(job.uuid.to_string());
+        .join(job.id.to_string());
     assert_eq!(mount.source, aliases.canonicalize().unwrap());
     assert!(mount.read_only);
     assert_eq!(fs::read(aliases.join(file_name)).await.unwrap(), script);
-    assert!(!workflow.data_dir(job.uuid).join("asset").exists());
+    assert!(!workflow.data_dir(job.id).join("asset").exists());
     assert!(
         provider
             .container(&spec.name)
@@ -605,8 +535,8 @@ async fn yield_and_resume_isolate_job_data_and_keep_unarchived_files() {
     provider.0.lock().unwrap().usage = Some(usage.clone());
     let manager = workflow.open(provider.clone()).await;
     let job = workflow.claim("fixture-image", "true");
-    let dir = workflow.job_dir(job.uuid);
-    let data = workflow.data_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
+    let data = workflow.data_dir(job.id);
 
     manager.start(job.clone()).await;
     let spec = provider.0.lock().unwrap().prepared[0].clone();
@@ -630,7 +560,7 @@ async fn yield_and_resume_isolate_job_data_and_keep_unarchived_files() {
     assert!(!workflow.settings.asset_dir.exists());
     let pinned: DAG =
         serde_json::from_slice(&fs::read(dir.join("graph.json")).await.unwrap()).unwrap();
-    assert_eq!(pinned.version, workflow.run.version);
+    assert_eq!(pinned.version, workflow.graph.0[0].version);
     fs::write(data.join("outputs/result.txt"), b"checkpoint")
         .await
         .unwrap();
@@ -645,11 +575,11 @@ async fn yield_and_resume_isolate_job_data_and_keep_unarchived_files() {
 
     let summary = watch_until(&manager, async {
         wait_for_file(&dir.join("usage/checkpoint.jsonl")).await;
-        manager.stop(job.uuid, StopReason::Yielded).await.unwrap();
+        manager.stop(job.id, StopReason::Yielded).await.unwrap();
         read_usage(&dir).await.summary.unwrap()
     })
     .await;
-    let result = manager.result(job.uuid).await.unwrap().unwrap();
+    let result = manager.result(job.id).await.unwrap().unwrap();
     assert_outcome(&result, JobOutcome::Yielded);
     assert_eq!(result.exit_code, 0);
     assert!(result.duration_ms.is_some());
@@ -658,16 +588,16 @@ async fn yield_and_resume_isolate_job_data_and_keep_unarchived_files() {
 
     let manager = workflow.open(provider.clone()).await;
     assert!(manager.recover().await.unwrap().is_empty());
-    assert_eq!(manager.result(job.uuid).await.unwrap(), Some(result));
+    assert_eq!(manager.result(job.id).await.unwrap(), Some(result));
     assert!(data.join("outputs/result.txt").exists());
     assert!(dir.join("usage/checkpoint.jsonl").exists());
     assert_eq!(provider.0.lock().unwrap().stops, 1);
 
     let resumed = workflow.claim("fixture-image", "true");
-    let resumed_dir = workflow.job_dir(resumed.uuid);
-    let resumed_data = workflow.data_dir(resumed.uuid);
-    assert_ne!(resumed.uuid, job.uuid);
-    assert_eq!(resumed.node_run_id, job.node_run_id);
+    let resumed_dir = workflow.job_dir(resumed.id);
+    let resumed_data = workflow.data_dir(resumed.id);
+    assert_ne!(resumed.id, job.id);
+    assert_eq!(resumed.node_id, job.node_id);
     manager.start(resumed.clone()).await;
     assert!(!resumed_data.join("outputs/result.txt").exists());
     watch_until(
@@ -676,13 +606,11 @@ async fn yield_and_resume_isolate_job_data_and_keep_unarchived_files() {
     )
     .await;
     drop(manager);
-    let finished_at = provider.exit(&format!("rayflow-{}", resumed.uuid), 0);
+    let finished_at = provider.exit(&format!("rayflow-{}", resumed.id), 0);
 
     let manager = workflow.open(provider).await;
-    manager
-        .start(recover_job(&manager, resumed.uuid).await)
-        .await;
-    let result = manager.result(resumed.uuid).await.unwrap().unwrap();
+    manager.start(recover_job(&manager, resumed.id).await).await;
+    let result = manager.result(resumed.id).await.unwrap().unwrap();
     assert_outcome(&result, JobOutcome::Succeeded);
     assert_eq!(result.exit_code, 0);
     assert_eq!(result.finished_at, Some(finished_at));
@@ -707,9 +635,9 @@ async fn restarting_during_execution_preserves_container_and_recovers_failure() 
     let manager = workflow.open(provider.clone()).await;
     let mut job = workflow.claim("fixture-image", "exit 7");
     job.required_gpu_memory_bytes = 1024;
-    job.assigned_gpu_cdi_device = Some(gpu_cdi_device.into());
-    let dir = workflow.job_dir(job.uuid);
-    let output = workflow.data_dir(job.uuid).join("outputs/checkpoint.txt");
+    job.assigned_gpu_cde_device = Some(gpu_cdi_device.into());
+    let dir = workflow.job_dir(job.id);
+    let output = workflow.data_dir(job.id).join("outputs/checkpoint.txt");
 
     manager.start(job.clone()).await;
     fs::write(&output, b"pending report").await.unwrap();
@@ -717,16 +645,16 @@ async fn restarting_during_execution_preserves_container_and_recovers_failure() 
     drop(manager);
 
     let manager = workflow.open(provider.clone()).await;
-    let recovered = recover_job(&manager, job.uuid).await;
+    let recovered = recover_job(&manager, job.id).await;
     assert_eq!(recovered.expired_at, job.expired_at);
     assert_eq!(
-        recovered.assigned_gpu_cdi_device,
-        job.assigned_gpu_cdi_device
+        recovered.assigned_gpu_cde_device,
+        job.assigned_gpu_cde_device
     );
     let mut redelivery = job.clone();
     redelivery.expired_at = Some(Timestamp::now());
     let start = manager.start(redelivery);
-    assert_eq!(manager.active_job_ids(), vec![job.uuid]);
+    assert_eq!(manager.active_job_ids(), vec![job.id]);
     tokio::join!(start, manager.start(recovered));
     assert_eq!(provider.0.lock().unwrap().starts, 1);
 
@@ -737,17 +665,17 @@ async fn restarting_during_execution_preserves_container_and_recovers_failure() 
         state.sample_fails = true;
     }
     watch_until(&manager, sample_started.notified()).await;
-    let finished_at = provider.exit(&format!("rayflow-{}", job.uuid), 7);
+    let finished_at = provider.exit(&format!("rayflow-{}", job.id), 7);
     drop(manager);
 
     let manager = workflow.open(provider).await;
-    let recovered = recover_job(&manager, job.uuid).await;
+    let recovered = recover_job(&manager, job.id).await;
     assert_eq!(
-        recovered.assigned_gpu_cdi_device.as_deref(),
+        recovered.assigned_gpu_cde_device.as_deref(),
         Some(gpu_cdi_device)
     );
     manager.start(recovered).await;
-    let result = manager.result(job.uuid).await.unwrap().unwrap();
+    let result = manager.result(job.id).await.unwrap().unwrap();
     assert_outcome(&result, JobOutcome::Failed);
     assert_eq!(result.exit_code, 7);
     assert_eq!(result.finished_at, Some(finished_at));
@@ -767,8 +695,8 @@ async fn recovering_a_lost_create_reply_starts_the_same_container() {
 
     manager.start(job.clone()).await;
 
-    assert!(workflow.job_dir(job.uuid).join("container.json").exists());
-    assert!(manager.result(job.uuid).await.unwrap().is_none());
+    assert!(workflow.job_dir(job.id).join("container.json").exists());
+    assert!(manager.result(job.id).await.unwrap().is_none());
     let state = provider.0.lock().unwrap();
     assert_eq!(state.creates, 1);
     assert_eq!(state.starts, 1);
@@ -789,7 +717,7 @@ async fn recovery_keeps_the_claim_when_container_inspection_is_unavailable() {
         state.fail_inspect = true;
         state.inspections
     };
-    let recovered = recover_job(&manager, job.uuid).await;
+    let recovered = recover_job(&manager, job.id).await;
     {
         let mut state = provider.0.lock().unwrap();
         assert_eq!(state.inspections, prior_inspections);
@@ -797,7 +725,7 @@ async fn recovery_keeps_the_claim_when_container_inspection_is_unavailable() {
     }
 
     manager.start(recovered).await;
-    assert!(manager.result(job.uuid).await.unwrap().is_none());
+    assert!(manager.result(job.id).await.unwrap().is_none());
     assert_eq!(provider.0.lock().unwrap().starts, 1);
 }
 
@@ -808,30 +736,19 @@ async fn recovering_an_expired_unrecorded_container_keeps_its_identity_for_clean
     let manager = workflow.open(provider.clone()).await;
     let mut job = workflow.claim("fixture-image", "sleep 30");
     job.expired_at = Some(Timestamp::now());
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     fs::create_dir(&dir).await.unwrap();
-    let mut persisted = serde_json::to_value(&job).unwrap();
-    persisted["node_config"]
-        .as_object_mut()
-        .unwrap()
-        .remove("name");
-    fs::write(
-        dir.join("job.json"),
-        serde_json::to_vec(&persisted).unwrap(),
-    )
-    .await
-    .unwrap();
+    fs::write(dir.join("job.json"), serde_json::to_vec(&job).unwrap())
+        .await
+        .unwrap();
     provider.create(provider.spec(&job).unwrap()).await.unwrap();
 
-    let recovered = recover_job(&manager, job.uuid).await;
-    assert_eq!(
-        recovered.node_config.get().as_ref().unwrap().name,
-        "default"
-    );
+    let recovered = recover_job(&manager, job.id).await;
+    assert_eq!(recovered.config, job.config);
     manager.start(recovered).await;
 
     assert!(dir.join("container.json").exists());
-    let result = manager.result(job.uuid).await.unwrap().unwrap();
+    let result = manager.result(job.id).await.unwrap().unwrap();
     assert_eq!(result.exit_code, 124);
     let state = provider.0.lock().unwrap();
     assert_eq!(state.creates, 1);
@@ -845,10 +762,10 @@ async fn summarizes_checkpoint_log_after_recovery() {
     let provider = FakeProvider::default();
     let manager = workflow.open(provider.clone()).await;
     let job = workflow.claim("fixture-image", "sleep 30");
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     manager.start(job.clone()).await;
     let started_at = provider
-        .container(&format!("rayflow-{}", job.uuid))
+        .container(&format!("rayflow-{}", job.id))
         .inspect()
         .await
         .unwrap()
@@ -878,7 +795,7 @@ async fn summarizes_checkpoint_log_after_recovery() {
     drop(manager);
 
     provider.0.lock().unwrap().containers.insert(
-        format!("rayflow-{}", job.uuid),
+        format!("rayflow-{}", job.id),
         ContainerState::Exited {
             exit_code: 0,
             started_at: Some(started_at),
@@ -886,7 +803,7 @@ async fn summarizes_checkpoint_log_after_recovery() {
         },
     );
     let manager = workflow.open(provider).await;
-    manager.start(recover_job(&manager, job.uuid).await).await;
+    manager.start(recover_job(&manager, job.id).await).await;
     let summary = watch_until(&manager, read_usage(&dir))
         .await
         .summary
@@ -923,7 +840,7 @@ async fn start_checks_the_current_result_under_the_job_lock() {
     let provider = FakeProvider::default();
     let manager = workflow.open(provider.clone()).await;
     let job = workflow.claim("fixture-image", "sleep 30");
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     let result_path = dir.join("result.json");
     manager.start(job.clone()).await;
     drop(manager);
@@ -941,7 +858,7 @@ async fn start_checks_the_current_result_under_the_job_lock() {
             .await
             .is_err()
     );
-    let finished_at = provider.exit(&format!("rayflow-{}", job.uuid), 143);
+    let finished_at = provider.exit(&format!("rayflow-{}", job.id), 143);
     let legacy = json!({
         "exit_code": 0,
         "outcome": "yield",
@@ -952,7 +869,7 @@ async fn start_checks_the_current_result_under_the_job_lock() {
     drop(lock);
     start.await;
 
-    let result = manager.result(job.uuid).await.unwrap().unwrap();
+    let result = manager.result(job.id).await.unwrap().unwrap();
     assert_outcome(&result, JobOutcome::Yielded);
     assert_eq!(result.exit_code, 0);
     assert_eq!(provider.0.lock().unwrap().starts, 1);
@@ -973,11 +890,11 @@ async fn expired_running_job_is_killed_when_events_are_unavailable() {
             .checked_add(Duration::from_secs(2))
             .unwrap(),
     );
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     manager.start(job.clone()).await;
     assert!(
         provider
-            .container(&format!("rayflow-{}", job.uuid))
+            .container(&format!("rayflow-{}", job.id))
             .inspect()
             .await
             .unwrap()
@@ -985,7 +902,7 @@ async fn expired_running_job_is_killed_when_events_are_unavailable() {
     );
 
     let summary = watch_until(&manager, read_usage(&dir)).await;
-    let result = manager.result(job.uuid).await.unwrap().unwrap();
+    let result = manager.result(job.id).await.unwrap().unwrap();
     assert_outcome(&result, JobOutcome::Failed);
     assert_eq!(result.exit_code, 124);
     assert_eq!(summary.summary.unwrap().latest, usage);
@@ -998,9 +915,9 @@ async fn usage_includes_a_sample_received_after_the_result_is_saved() {
     let provider = FakeProvider::default();
     let manager = workflow.open(provider.clone()).await;
     let job = workflow.claim("fixture-image", "sleep 30");
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     manager.start(job.clone()).await;
-    let container = provider.container(&format!("rayflow-{}", job.uuid));
+    let container = provider.container(&format!("rayflow-{}", job.id));
 
     let sample = example_usage();
     let opened = Arc::new(Notify::new());
@@ -1018,11 +935,8 @@ async fn usage_includes_a_sample_received_after_the_result_is_saved() {
 
     let usage = watch_until(&manager, async {
         opened.notified().await;
-        manager
-            .stop(job.uuid, StopReason::Terminated)
-            .await
-            .unwrap();
-        let result = manager.result(job.uuid).await.unwrap().unwrap();
+        manager.stop(job.id, StopReason::Terminated).await.unwrap();
+        let result = manager.result(job.id).await.unwrap().unwrap();
         assert_outcome(&result, JobOutcome::Terminated);
         assert!(!dir.join("usage.json").exists());
         assert!(matches!(
@@ -1060,7 +974,7 @@ async fn checkpoint_write_failure_retains_only_a_bounded_batch_for_retry() {
     let provider = FakeProvider::default();
     let manager = workflow.open(provider.clone()).await;
     let job = workflow.claim("fixture-image", "sleep 30");
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     manager.start(job.clone()).await;
     fs::write(dir.join("usage"), b"checkpoint directory unavailable")
         .await
@@ -1085,10 +999,7 @@ async fn checkpoint_write_failure_retains_only_a_bounded_batch_for_retry() {
         consumed.notified().await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         fs::remove_file(dir.join("usage")).await.unwrap();
-        manager
-            .stop(job.uuid, StopReason::Terminated)
-            .await
-            .unwrap();
+        manager.stop(job.id, StopReason::Terminated).await.unwrap();
         read_usage(&dir).await;
         fs::read(dir.join("usage/checkpoint.jsonl")).await.unwrap()
     })
@@ -1108,18 +1019,18 @@ async fn stalled_usage_sampling_does_not_delay_stopping_a_job() {
     provider.0.lock().unwrap().sample_started = Some(sample_started.clone());
     let manager = workflow.open(provider).await;
     let job = workflow.claim("fixture-image", "sleep 30");
-    let dir = workflow.job_dir(job.uuid);
+    let dir = workflow.job_dir(job.id);
     manager.start(job.clone()).await;
     let usage = watch_until(&manager, async {
         sample_started.notified().await;
         timeout(
             Duration::from_millis(300),
-            manager.stop(job.uuid, StopReason::Terminated),
+            manager.stop(job.id, StopReason::Terminated),
         )
         .await
         .expect("result must be independent of sampling")
         .unwrap();
-        let result = manager.result(job.uuid).await.unwrap().unwrap();
+        let result = manager.result(job.id).await.unwrap().unwrap();
         assert_outcome(&result, JobOutcome::Terminated);
         read_usage(&dir).await
     })
@@ -1146,10 +1057,10 @@ async fn docker_exit_statuses_are_recovered() {
         let mut manager = workflow.open(docker_for_test.clone()).await;
         for (job, outcome, exit_code) in test_jobs {
             manager.start(job.clone()).await;
-            let container = docker_for_test.container(&format!("rayflow-{}", job.uuid));
+            let container = docker_for_test.container(&format!("rayflow-{}", job.id));
             assert!(container.inspect().await.unwrap().is_running());
             drop(manager);
-            fs::write(workflow.data_dir(job.uuid).join("outputs/exit"), b"")
+            fs::write(workflow.data_dir(job.id).join("outputs/exit"), b"")
                 .await
                 .unwrap();
             let status = timeout(Duration::from_secs(10), container.wait())
@@ -1166,8 +1077,8 @@ async fn docker_exit_statuses_are_recovered() {
             ));
 
             manager = workflow.open(docker_for_test.clone()).await;
-            manager.start(recover_job(&manager, job.uuid).await).await;
-            let result = manager.result(job.uuid).await.unwrap().unwrap();
+            manager.start(recover_job(&manager, job.id).await).await;
+            let result = manager.result(job.id).await.unwrap().unwrap();
             assert_outcome(&result, outcome);
             assert_eq!(result.exit_code, exit_code);
             assert!(result.duration_ms.is_some());
@@ -1178,7 +1089,7 @@ async fn docker_exit_statuses_are_recovered() {
 
     for (job, _, _) in jobs {
         docker
-            .container(&format!("rayflow-{}", job.uuid))
+            .container(&format!("rayflow-{}", job.id))
             .remove()
             .await
             .unwrap();

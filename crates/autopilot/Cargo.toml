@@ -1,0 +1,12 @@
+[package]
+name = "autopilot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rayflow-core = { workspace = true }
+serde = { workspace = true }
+jiff = { workspace = true }
+toasty = { workspace = true }
+uuid = { workspace = true }

@@ -11,9 +11,10 @@ use std::{
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use graph::{GraphStore, types::DAG};
 use jiff::Timestamp;
-use scheduler::{Job, JobArtifactName};
+use rayflow_api::job::JobArtifactName;
+use rayflow_core::graph::{GraphStore, domain::dag::DAG};
+use rayflow_core::scheduler::domain::Job;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     fs,
@@ -203,7 +204,7 @@ where
     /// Reserves the claim immediately and returns the future that starts its job.
     /// Driving several of these futures lets independent image and input transfers overlap.
     pub fn start(&self, job: Job) -> impl Future<Output = ()> + '_ {
-        let job_id = job.uuid;
+        let job_id = job.id;
         let admitted = self.inner.active.lock().unwrap().insert(job_id);
         async move {
             if !admitted {
@@ -225,7 +226,7 @@ where
     }
 
     async fn launch(&self, claim: &Job) -> Result<(), Error> {
-        let job_id = claim.uuid;
+        let job_id = claim.id;
         let directory = self.job_dir(job_id);
         ensure_dir(&directory).await?;
         let job;
@@ -252,21 +253,14 @@ where
 
         // The claim reservation excludes another startup while preparation runs
         // without the lifecycle lock.
-        if job.run.is_unloaded() {
-            return Err(Error::JobManager(format!(
-                "job {} is missing its pinned run",
-                job.uuid
-            )));
-        }
-        if job.node_config.is_unloaded() || job.node_config.get().is_none() {
+        if job.config.is_none() {
             return Err(Error::MissingConfig);
         }
         let graph = self.load_graph(&job).await?;
-        let node_run = job.node_run.get();
         let node = graph
             .nodes
             .iter()
-            .find(|node| node.id == node_run.node_id)
+            .find(|node| node.id == job.node_id)
             .ok_or_else(|| Error::JobManager("job node is missing from graph".into()))?;
         write_json(&directory.join("graph.json"), &graph).await?;
         let data = self.data_dir(job_id);
@@ -348,25 +342,18 @@ where
     }
 
     async fn load_graph(&self, job: &Job) -> Result<DAG, Error> {
-        if job.node_run.is_unloaded() {
-            return Err(Error::JobManager(format!(
-                "job {} is missing its pinned node run",
-                job.uuid
-            )));
-        }
-        let node_run = job.node_run.get();
-        let path = self.job_dir(job.uuid).join("graph.json");
+        let path = self.job_dir(job.id).join("graph.json");
         let graph: DAG = match read_optional_json(&path).await? {
             Some(graph) => graph,
             None => self
                 .inner
                 .graph_store
                 .clone()
-                .load(node_run.graph_id, Some(node_run.version))
+                .load(job.graph_id, Some(job.version))
                 .await
                 .map_err(|error| Error::JobManager(format!("load graph: {error}")))?,
         };
-        if graph.id != node_run.graph_id || graph.version != node_run.version {
+        if graph.id != job.graph_id || graph.version != job.version {
             return Err(Error::JobManager(
                 "job graph identity does not match its pinned version".into(),
             ));
@@ -375,9 +362,9 @@ where
     }
 
     async fn persist_claim(&self, claim: &Job) -> Result<Job, Error> {
-        let path = self.job_dir(claim.uuid).join("job.json");
+        let path = self.job_dir(claim.id).join("job.json");
         match read_optional_json(&path).await? {
-            Some(job) => validate_job_id(job, claim.uuid),
+            Some(job) => validate_job_id(job, claim.id),
             None => {
                 write_json(&path, claim).await?;
                 Ok(claim.clone())
@@ -386,7 +373,7 @@ where
     }
 
     async fn record_start_failure(&self, claim: &Job) -> Result<(), Error> {
-        let job_id = claim.uuid;
+        let job_id = claim.id;
         ensure_dir(&self.job_dir(job_id)).await?;
         let _lock = self.lock_job(job_id).await?;
         if self.is_completed(job_id).await? {
@@ -523,7 +510,7 @@ where
         start_created: bool,
     ) -> Result<(), Error> {
         let container = self.container(metadata)?;
-        let job_id = job.uuid;
+        let job_id = job.id;
         self.inner
             .containers
             .lock()
@@ -815,7 +802,7 @@ async fn write_changed(path: &Path, value: String) -> Result<bool, Error> {
 }
 
 fn validate_job_id(job: Job, job_id: Uuid) -> Result<Job, Error> {
-    if job.uuid != job_id {
+    if job.id != job_id {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "job UUID does not match its workdir",

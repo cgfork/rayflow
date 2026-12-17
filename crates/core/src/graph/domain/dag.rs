@@ -16,13 +16,13 @@ pub struct DAG {
     pub id: Uuid,
     pub name: String,
     pub version: u64,
-    #[serde(skip)]
+    #[serde(default)]
     pub updated_at: Timestamp,
-    #[serde(skip)]
+    #[serde(default)]
     pub updated_by: String,
-    #[serde(skip)]
+    #[serde(default)]
     pub created_at: Timestamp,
-    #[serde(skip)]
+    #[serde(default)]
     pub created_by: String,
     pub nodes: Vec<Node>,
     /// Directed edges as `(from, to)` node-id pairs.

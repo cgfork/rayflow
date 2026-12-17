@@ -1,4 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { encodeRunView } from './graphFixtures';
+import { toDag } from '../src/graphApi';
 import type { Agent, Graph, GraphNode, Job, NodeStatus, Run, RunView } from '../src/types';
 import { expectDrawerAlignedWithInspector } from './drawer';
 
@@ -37,14 +39,11 @@ const run: Run = {
   graph_id: inventory.id, version: published.version, revision: 1, created_at: timestamp, updated_at: timestamp,
 };
 const statuses: NodeStatus[] = ['Succeeded', 'Running', 'Ready'];
-const inputFiles = [
-  { file_name: 'warehouse counts.csv', source: 'collect.snapshot.csv', required: true, format: 'csv' },
-  { file_name: 'warehouse manifest.json', source: 'collect.manifest.json', required: true, format: 'json' },
-];
 const outputFiles = [
   { file_name: 'validated warehouse counts.csv', kind: 'File' as const },
   { file_name: 'reconciliation manifest.json', kind: 'File' as const },
 ];
+const inputFiles = outputFiles.map(({ file_name }) => ({ file_name, source: `${published.nodes[0].name}.${file_name}` }));
 const nodesWithFiles = [{ ...published.nodes[0], outputs: outputFiles }, { ...published.nodes[1], inputs: inputFiles }, published.nodes[2]];
 const runView: RunView = {
   run, graph: published,
@@ -69,12 +68,12 @@ async function mockWorkspace(page: Page) {
   await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
   await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route(`**${api}/health`, (route) => route.fulfill({ body: 'ok' }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [inventory, catalog, credits], next_cursor: null } }));
-  await page.route(`**${api}/graphs/${inventory.id}/draft`, (route) => route.fulfill({ json: inventory }));
-  await page.route(/\/api\/v1\/graphs\?limit=(50|200)$/, (route) => route.fulfill({ json: { items: versions, next_cursor: null } }));
-  await page.route(`**${api}/graphs/${inventory.id}`, (route) => route.fulfill({ json: published }));
+  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [inventory, catalog, credits].map(toDag), next_cursor: null } }));
+  await page.route(`**${api}/graphs/${inventory.id}/draft`, (route) => route.fulfill({ json: toDag(inventory) }));
+  await page.route(/\/api\/v1\/graphs\?limit=(50|200)$/, (route) => route.fulfill({ json: { items: versions.map(toDag), next_cursor: null } }));
+  await page.route(`**${api}/graphs/${inventory.id}`, (route) => route.fulfill({ json: toDag(published) }));
   await page.route(`**${api}/runs?graph_id=${inventory.id}&limit=50`, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
-  await page.route(`**${api}/runs/${run.uuid}`, (route) => route.fulfill({ json: runView }));
+  await page.route(`**${api}/runs/${run.uuid}`, (route) => route.fulfill({ json: encodeRunView(runView) }));
   await page.route(`**${api}/jobs?run_id=${run.uuid}&limit=50`, (route) => route.fulfill({ json: { items: [job], next_cursor: null } }));
   await page.route(`**${api}/agents?limit=50`, (route) => route.fulfill({ json: { items: [agent, { ...agent, id: 2, uuid: 'a3000002-0000-4000-8000-000000000000', online: false, active_jobs: 0 }], next_cursor: null } }));
 }

@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rayflow-core = { workspace = true }
+workflow = { workspace = true }
 catalog = { workspace = true }
-graph = { workspace = true }
 mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

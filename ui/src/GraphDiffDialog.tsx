@@ -2,21 +2,20 @@ import { useMemo, useState } from 'react';
 import { GitCompare } from 'lucide-react';
 import { shortId, usePaged, useRemote } from './api';
 import { Badge, ErrorBanner, Loading, Modal, Pagination } from './components';
+import { readGraphPage } from './graphApi';
 import FlowCanvas, { type CanvasChange, type CanvasDiff } from './FlowCanvas';
-import type { AnnotationMatchNodeSettings, Graph } from './types';
+import type { Graph } from './types';
 
 type GraphVersion = Pick<Graph, 'id' | 'name' | 'version'>;
 type Scalar = string | number | boolean | null;
-type DiffValue = Scalar | { port: Record<string, Scalar> } | { json: unknown };
-type FieldDiff<Field = string, Value = Scalar> = { field: Field; change: [Value, Value] };
+type DiffValue = Scalar | { json: unknown };
+type FieldDiff<Field = string, Value = unknown> = { field: Field; change: [Value, Value] };
 type PortDiff =
   | { kind: 'changed'; index: number; changes: FieldDiff[] }
-  | { kind: 'added' | 'removed'; index: number; value: Record<string, Scalar> };
-type OverrideDiff = { name: string; before: AnnotationMatchNodeSettings | null; after: AnnotationMatchNodeSettings | null };
+  | { kind: 'added' | 'removed'; index: number; value: Record<string, unknown> };
+type OverrideDiff = { name: string; before?: unknown; after?: unknown };
 type SettingsDiff =
-  | FieldDiff<'config', unknown>
-  | FieldDiff<'timeout', string>
-  | { field: 'resource'; change: FieldDiff<'cpu_cores' | 'memory_bytes' | 'gpu_memory_bytes'>[] }
+  | FieldDiff<'config'>
   | { field: 'overrides'; change: OverrideDiff[] };
 type NodeDiff =
   | FieldDiff<'id' | 'name' | 'node_type'>
@@ -40,16 +39,15 @@ const workflowFields = {
 };
 
 interface GraphComparison {
-  changes: (FieldDiff<keyof typeof workflowFields> | { field: 'structure'; change: StructureDiff })[];
+  changes: (FieldDiff<keyof typeof workflowFields, Scalar> | { field: 'structure'; change: StructureDiff })[];
   before_node_names: Record<string, string>;
   after_node_names: Record<string, string>;
 }
 
 const nodeFields: Record<string, string> = {
   id: 'Node ID', name: 'Name', node_type: 'Node type', file_name: 'File name',
-  source: 'Source', required: 'Required', format: 'Format', kind: 'Kind',
+  node_id: 'Producer node', output: 'Producer output', asset_name: 'File name', kind: 'Kind',
   asset_id: 'Asset ID',
-  cpu_cores: 'CPU cores', memory_bytes: 'Memory (bytes)', gpu_memory_bytes: 'GPU memory (bytes)',
 };
 
 function versionKey(graph: GraphVersion) {
@@ -66,7 +64,7 @@ export default function GraphDiffDialog({ target, close }: { target: Graph; clos
   const [allWorkflows, setAllWorkflows] = useState(false);
   const [selected, setSelected] = useState('');
   const [base, setBase] = useState<Graph>();
-  const versions = usePaged<Graph>(allWorkflows ? '/graphs' : `/graphs?graph_id=${encodeURIComponent(target.id)}`);
+  const versions = usePaged(allWorkflows ? '/graphs' : `/graphs?graph_id=${encodeURIComponent(target.id)}`, readGraphPage);
   const choices = versions.data?.items.filter((graph) => versionKey(graph) !== versionKey(target)) ?? [];
   const chosen = choices.find((graph) => versionKey(graph) === selected);
   const comparison = useRemote<GraphComparison>(base ? diffPath(base, target) : null);
@@ -117,15 +115,11 @@ function settingsRows(changes: SettingsDiff[]): DiffRow[] {
     switch (field) {
       case 'config':
         return [{ key: 'settings:config', label: 'Settings · Configuration', values: [{ json: change[0] }, { json: change[1] }] }];
-      case 'resource':
-        return change.map(({ field, change }) => ({ key: `settings:resource:${field}`, label: `Settings · ${nodeFieldName(field)}`, values: change }));
-      case 'timeout':
-        return [{ key: 'settings:timeout', label: 'Settings · Timeout', values: change }];
       case 'overrides':
         return change.map(({ name, before, after }) => ({
           key: `settings:override:${name}`,
           label: `Settings · Override · ${name}`,
-          values: [before === null ? null : { json: before }, after === null ? null : { json: after }],
+          values: [before == null ? null : { json: before }, after == null ? null : { json: after }],
         }));
     }
   });
@@ -138,9 +132,9 @@ function nodeRows(changes: NodeDiff[]): DiffRow[] {
       return change.flatMap<DiffRow>((port) => {
         const label = `${{ inputs: 'Input', outputs: 'Output', assets: 'Asset' }[field]} ${port.index + 1}`;
         if (port.kind === 'changed') {
-          return port.changes.map(({ field, change }) => ({ key: `${label}:${field}`, label: `${label} · ${nodeFieldName(field)}`, values: change }));
+          return port.changes.map(({ field, change }) => ({ key: `${label}:${field}`, label: `${label} · ${nodeFieldName(field)}`, values: [asDiffValue(change[0]), asDiffValue(change[1])] }));
         }
-        const value = { port: port.value };
+        const value = asDiffValue(port.value);
         return [{
           key: label,
           label: `${label} · ${port.kind === 'added' ? 'Added' : 'Removed'}`,
@@ -148,8 +142,14 @@ function nodeRows(changes: NodeDiff[]): DiffRow[] {
         }];
       });
     }
-    return [{ key: field, label: nodeFieldName(field), values: change }];
+    return [{ key: field, label: nodeFieldName(field), values: [asDiffValue(change[0]), asDiffValue(change[1])] }];
   });
+}
+
+function asDiffValue(value: unknown): DiffValue {
+  if (value == null) return null;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value;
+  return { json: value };
 }
 
 function scalarValue(value: Scalar) {
@@ -159,10 +159,7 @@ function scalarValue(value: Scalar) {
 
 function ChangeValue({ value }: { value: DiffValue }) {
   if (value === null || typeof value !== 'object') return scalarValue(value);
-  if ('json' in value) return <pre className="graph-diff-json">{JSON.stringify(value.json, null, 2)}</pre>;
-  return <dl className="graph-diff-value">{Object.entries(value.port).map(([field, item]) => <div key={field}>
-    <dt>{nodeFieldName(field)}</dt><dd>{scalarValue(item)}</dd>
-  </div>)}</dl>;
+  return <pre className="graph-diff-json">{JSON.stringify(value.json, null, 2)}</pre>;
 }
 
 function ChangeTable({ label, rows }: { label: string; rows: DiffRow[] }) {
@@ -170,8 +167,8 @@ function ChangeTable({ label, rows }: { label: string; rows: DiffRow[] }) {
     <thead><tr><th scope="col">Change</th><th scope="col">Before</th><th scope="col">After</th></tr></thead>
     <tbody>{rows.map(({ key, label, values: [before, after] }) => <tr key={key}>
       <th scope="row">{label}</th>
-      <td className={before === null ? 'muted' : 'graph-diff-before'}><ChangeValue value={before} /></td>
-      <td className={after === null ? 'muted' : 'graph-diff-after'}><ChangeValue value={after} /></td>
+      <td className={before == null ? 'muted' : 'graph-diff-before'}><ChangeValue value={before} /></td>
+      <td className={after == null ? 'muted' : 'graph-diff-after'}><ChangeValue value={after} /></td>
     </tr>)}</tbody>
   </table>;
 }

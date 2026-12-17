@@ -1,10 +1,11 @@
 import { randomUUID } from './uuid';
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Activity, ArrowRight, ArrowUpCircle, ArrowUpRight, Box, CircleCheck, Clock3, Download, GitBranch, Play, Plus, RotateCcw, Workflow, X } from 'lucide-react';
-import { api, dateTime, isHttpDownloadUrl, relativeTime, send, shortId, usePaged, useRemote } from './api';
+import { dateTime, isHttpDownloadUrl, relativeTime, send, shortId, usePaged, useRemote } from './api';
 import { Back, Badge, Details, Empty, ErrorBanner, Loading, Modal, PageHeader, Pagination, Refresh, SearchBox, UuidCopy, UuidText } from './components';
 import FlowCanvas from './FlowCanvas';
 import RuntimeNodeArtifacts, { useNodeArchives } from './RuntimeNodeArtifacts';
+import { readGraph, readGraphPage, readRunView } from './graphApi';
 import WorkflowPicker from './WorkflowPicker';
 import type { Graph, GraphNode, NodeRun, Run, RunFileTransfer, RunView } from './types';
 
@@ -33,7 +34,7 @@ export default function Runtime({ notify, openJobs, graphId, onGraphChange }: {
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [search, setSearch] = useState('');
-  const graph = useRemote<Graph>(graphId ? `/graphs/${encodeURIComponent(graphId)}` : null);
+  const graph = useRemote(graphId ? `/graphs/${encodeURIComponent(graphId)}` : null, readGraph);
   const workflow = graphId ? { id: graphId, name: graph.data?.name ?? `Workflow ${graphId}` } : null;
   const workflowName = graph.data?.name ?? (graphId ? `Workflow ${shortId(graphId)}` : '');
   const path = graphId ? `/runs?graph_id=${encodeURIComponent(graphId)}` : null;
@@ -99,7 +100,7 @@ function StartRun({ close, completed, workflow }: { close: () => void; completed
         if (annotations.has(key)) throw new Error(`Annotation key "${key}" is already used.`);
         annotations.set(key, value);
       }
-      await api<Graph>(`/graphs/${graphId}`);
+      await readGraph(`/graphs/${graphId}`);
       await send('/runs/start', {
         graph_id: graphId,
         data_id: dataId,
@@ -136,7 +137,7 @@ function StartRun({ close, completed, workflow }: { close: () => void; completed
 }
 
 function RunDetail({ id, close, notify, openJobs }: { id: string; close: () => void; notify: (message: string) => void; openJobs: (runId: string) => void }) {
-  const result = useRemote<RunView>(`/runs/${id}`);
+  const result = useRemote(`/runs/${id}`, readRunView);
   const inspector = useRef<HTMLElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [upgrading, setUpgrading] = useState(false);
@@ -229,7 +230,7 @@ function RuntimeNodeDetails({ runId, node, nodeRun, revision, inspector }: {
 }
 
 function UpgradeRun({ id, close, completed }: { id: string; close: () => void; completed: (message: string) => void }) {
-  const result = useRemote<RunView>(`/runs/${id}`);
+  const result = useRemote(`/runs/${id}`, readRunView);
   const [busy, setBusy] = useState(false);
   return <Modal title="Upgrade workflow" close={() => { if (!busy) close(); }}>
     <ErrorBanner error={result.error} retry={result.refresh} />
@@ -239,7 +240,7 @@ function UpgradeRun({ id, close, completed }: { id: string; close: () => void; c
 
 function UpgradeForm({ view, stale, busy, setBusy, close, completed }: { view: RunView; stale: boolean; busy: boolean; setBusy: (busy: boolean) => void; close: () => void; completed: (message: string) => void }) {
   const { run } = view;
-  const versions = usePaged<Graph>(`/graphs?graph_id=${run.graph_id}`);
+  const versions = usePaged(`/graphs?graph_id=${run.graph_id}`, readGraphPage);
   const [version, setVersion] = useState('');
   const [nodeId, setNodeId] = useState('');
   const [error, setError] = useState<string>();
@@ -285,7 +286,7 @@ function UpgradeForm({ view, stale, busy, setBusy, close, completed }: { view: R
 }
 
 function RunCommand({ id, action, initialNode, close, completed }: { id: string; action: RunAction; initialNode?: string; close: () => void; completed: (message: string) => void }) {
-  const result = useRemote<RunView>(`/runs/${id}`);
+  const result = useRemote(`/runs/${id}`, readRunView);
   const [nodeId, setNodeId] = useState(initialNode ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();

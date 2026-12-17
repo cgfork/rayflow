@@ -1,5 +1,5 @@
 import { randomUUID } from './uuid';
-import type { Graph, GraphNode, NodeSettings, Output } from './types';
+import type { Graph, GraphNode, Input, NodeSettings, Output } from './types';
 
 const utf8 = new TextEncoder();
 
@@ -68,15 +68,17 @@ export function outputChoices(graph: Graph, nodeId: string) {
 
 export function updateGraphNode(graph: Graph, updated: GraphNode): Graph {
   const old = graph.nodes.find((node) => node.id === updated.id);
-  const references = new Map<string, string>();
+  const references = new Map<string, Input>();
   old?.outputs.forEach((output, index) => {
     const renamed = updated.outputs.find((item) => item.file_name === output.file_name)
       ?? (old.outputs.length === updated.outputs.length ? updated.outputs[index] : undefined);
-    references.set(`${old.name}.${output.file_name}`, renamed ? `${updated.name}.${renamed.file_name}` : '');
+    references.set(`${old.name}.${output.file_name}`, renamed
+      ? { source: `${updated.name}.${renamed.file_name}`, file_name: renamed.file_name }
+      : { source: '', file_name: '' });
   });
   return { ...graph, nodes: graph.nodes.map((node) => {
     const current = node.id === updated.id ? updated : node;
-    return { ...current, inputs: current.inputs.map((input) => ({ ...input, source: references.get(input.source) ?? input.source })) };
+    return { ...current, inputs: current.inputs.map((input) => references.get(input.source) ?? input) };
   }) };
 }
 
@@ -84,7 +86,10 @@ export function disconnectEdges(graph: Graph, edges: [string, string][]): Graph 
   const disconnected = { ...graph, edges: graph.edges.filter(([source, target]) => !edges.some(([from, to]) => from === source && to === target)) };
   return { ...disconnected, nodes: disconnected.nodes.map((node) => {
     const upstream = upstreamIds(disconnected, node.id);
-    return { ...node, inputs: node.inputs.map((input) => ({ ...input, source: disconnected.nodes.some((producer) => upstream.has(producer.id) && producer.outputs.some((output) => input.source === `${producer.name}.${output.file_name}`)) ? input.source : '' })) };
+    return { ...node, inputs: node.inputs.map((input) =>
+      disconnected.nodes.some((producer) => upstream.has(producer.id) && producer.outputs.some((output) => input.source === `${producer.name}.${output.file_name}`))
+        ? input
+        : { source: '', file_name: '' }) };
   }) };
 }
 
@@ -195,7 +200,7 @@ export function removeNodes(graph: Graph, ids: string[]): Graph {
   const sources = new Set(graph.nodes.filter((node) => ids.includes(node.id)).flatMap((node) => node.outputs.map((output) => `${node.name}.${output.file_name}`)));
   return { ...graph,
     node_count: graph.nodes.filter((node) => !ids.includes(node.id)).length,
-    nodes: graph.nodes.filter((node) => !ids.includes(node.id)).map((node) => ({ ...node, inputs: node.inputs.map((input) => ({ ...input, source: sources.has(input.source) ? '' : input.source })) })),
+    nodes: graph.nodes.filter((node) => !ids.includes(node.id)).map((node) => ({ ...node, inputs: node.inputs.map((input) => sources.has(input.source) ? { source: '', file_name: '' } : input) })),
     edges: graph.edges.filter(([source, target]) => !ids.includes(source) && !ids.includes(target)),
   };
 }

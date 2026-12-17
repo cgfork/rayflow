@@ -2,48 +2,47 @@
 
 Rayflow is a DAG-based task runtime. A graph describes nodes and directed edges;
 a run persists the execution state of those nodes. Commands, logical tasks, and
-task events are append-only records. Consumers apply those records to durable
-runtime state and create executable jobs.
+job results are append-only records. The pilot applies them to runtime state and
+dispatches logical tasks as jobs.
 
-The workspace contains five core crates and three binaries:
-
-- `event` defines backend-independent event, emit, read, poll, and reactive-consumer contracts.
-- `graph` defines graph primitives, validation, and the versioned graph store.
+- `core` defines graph and execution models, polling, dispatch, and job types.
+- `api` defines the shared HTTP requests and responses, including core DAG requests and responses.
+- `workflow` validates workflows and agent inventories.
 - `coordinator` provides MySQL-backed leader election.
-- `runtime` applies commands and owns run and node-run state.
-- `scheduler` actuates tasks into jobs and abstracts scheduling destinations.
-- `server` exposes the HTTP API.
-- `pilot` consumes logs while holding the leader lease.
+- `catalog` manages artifact metadata and storage.
+- `server` exposes the HTTP API and claims jobs for agents.
+- `autopilot` contains the navigator, actuator, and thruster log consumers and owns the command log and result models.
+- `pilot` runs those consumers while holding the leader lease.
 - `agent` polls for jobs, executes containers, and reports results.
 
 ```mermaid
 flowchart LR
-    logs[Command, task, and task-event logs] --> actuator[Actuator]
-    actuator --> state[Runtime graph state]
-    actuator --> jobs[Job]
-    jobs --> scheduler[Scheduler trait]
-    agent[Agent via HTTP] -->|POST /jobs/poll| jobs
-    scheduler --> timeouts[Job timeouts]
-    scheduler -. external adapter .-> external[Kubernetes / Volcano]
+    results[Job result log] --> navigator[Navigator]
+    navigator --> commands[Command log]
+    commands --> actuator[Actuator]
+    actuator --> outcomes[Command results]
+    actuator --> tasks[Task log]
+    tasks --> thruster[Thruster]
+    thruster --> jobs[Scheduled jobs]
+    jobs --> server[Server]
+    server -->|POST /jobs/poll| agent[Agent]
+    agent -->|Report outcome| server
+    server --> results
 ```
 
-## Control Flow
+The server registers and locks the agent, accounts for active claims, and
+selects scheduled jobs by priority and resource tier in one transaction. In each
+leader-held pass, the navigator turns current job results into commands. The
+actuator applies commands and records their outcomes. The thruster dispatches
+ready tasks as jobs. Each cursor advances in the transaction that commits its
+stage's outputs. Successful command results have empty error fields.
 
-1. The server accepts a run command and appends a `CommandEntry`.
-2. The pilot acquires or renews the coordinator lease.
-3. The pilot consumes commands and applies them through `runtime::Backend`.
-4. Command application creates or advances node runs and emits logical `Task` records.
-5. The scheduler actuator converts tasks into `Job` records and activates ready nodes.
-6. An agent polls for resource-fitting jobs, executes them, and reports a task event.
-7. The pilot consumes the task event, settles the job, and applies the resulting command.
-8. Effects and log acknowledgements commit in the same transaction where possible.
-
-The pilot serializes global log consumption. Standby pilots do no work until the
+Standby pilots do no work until the
 current leader's lease expires or is released.
 
 ## State Machine
 
-A task is emitted when a node is created or transitions to `Ready`. The actuator
+A task is emitted when a node is created or transitions to `Ready`. The pilot
 activates a ready task as `Running` without emitting another task.
 
 ```mermaid
@@ -66,7 +65,7 @@ stateDiagram-v2
 
 `Pending` is a deferral. `Resume` creates a fresh task in the same node run and
 revision; the old job remains terminal as `Yielded`. `Rerun` advances the node
-revision. `Dryrun` mocks upstream success so selected nodes can be prepared.
+revision.
 
 ## Persistence Boundaries
 
@@ -74,7 +73,5 @@ The database stores graph versions, editable graph drafts, runs, node runs,
 configurations, jobs, and the three append-only logs. Toasty models are the
 source of truth; `rayflow.sql` mirrors the model schema for direct provisioning.
 
-Transactions cover command effects and acknowledgements, actuator task/job
-materialization, task-event handling, and pilot timeout handling. External
-schedulers must submit committed requests and reconcile submissions after an
-uncertain response or rollback.
+Transactions cover command effects and acknowledgements, task dispatch, job
+claims and results, and pilot timeout handling.

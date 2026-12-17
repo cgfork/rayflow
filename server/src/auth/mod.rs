@@ -23,32 +23,15 @@ use axum::{
     routing::{get, post},
 };
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
+pub use rayflow_api::auth::User;
+use rayflow_api::auth::{
+    AuthErrorBody, LoginProvider, LoginProviderKind, LoginRequest, OidcCallbackQuery,
+    ProvidersResponse,
+};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use toasty::{Db, Executor, schema::Model};
 use uuid::Uuid;
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct User {
-    pub id: String,
-    pub provider: String,
-    pub subject: String,
-    pub name: String,
-    pub email: Option<String>,
-}
-
-impl User {
-    pub fn new(provider: &str, subject: &str, name: String, email: Option<String>) -> Self {
-        Self {
-            id: digest(&serde_json::to_string(&(provider, subject)).unwrap()),
-            provider: provider.into(),
-            subject: subject.into(),
-            name,
-            email,
-        }
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -76,7 +59,9 @@ impl IntoResponse for AuthError {
         };
         let mut response = (
             status,
-            Json(serde_json::json!({ "error": self.to_string() })),
+            Json(AuthErrorBody {
+                error: self.to_string(),
+            }),
         )
             .into_response();
         response
@@ -405,46 +390,49 @@ async fn no_cache(request: Request, next: Next) -> Response {
 async fn providers(
     State(state): State<AuthState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, AuthError> {
+) -> Result<Json<ProvidersResponse>, AuthError> {
     if !state.enabled {
-        return Ok(Json(
-            serde_json::json!({ "enabled": false, "company_name": "Rayflow", "providers": [] }),
-        ));
+        return Ok(Json(ProvidersResponse {
+            enabled: false,
+            company_name: "Rayflow".into(),
+            public_url: None,
+            providers: Vec::new(),
+        }));
     }
     let auth = state.required()?;
     let mut providers: Vec<_> = auth
         .0
         .passwords
         .iter()
-        .map(|p| serde_json::json!({ "id": p.id(), "label": p.label(), "kind": "password" }))
+        .map(|provider| LoginProvider {
+            id: provider.id().into(),
+            label: provider.label().into(),
+            kind: LoginProviderKind::Password,
+        })
         .collect();
     if auth.0.oidc.is_some() {
-        providers
-            .push(serde_json::json!({ "id": "oidc", "label": "Company SSO", "kind": "redirect" }));
+        providers.push(LoginProvider {
+            id: "oidc".into(),
+            label: "Company SSO".into(),
+            kind: LoginProviderKind::Redirect,
+        });
     }
-    Ok(Json(serde_json::json!({
-        "enabled": true,
-        "company_name": auth.0.config.company_name,
-        "public_url": auth.browser_url(&headers),
-        "providers": providers,
-    })))
+    Ok(Json(ProvidersResponse {
+        enabled: true,
+        company_name: auth.0.config.company_name.clone(),
+        public_url: Some(auth.browser_url(&headers)),
+        providers,
+    }))
 }
 
 async fn me(State(state): State<AuthState>, headers: HeaderMap) -> Result<Json<User>, AuthError> {
     Ok(Json(state.required()?.user(&headers).await?))
 }
 
-#[derive(Deserialize)]
-struct Credentials {
-    provider: String,
-    username: String,
-    password: String,
-}
-
 async fn login(
     State(state): State<AuthState>,
     headers: HeaderMap,
-    Json(credentials): Json<Credentials>,
+    Json(credentials): Json<LoginRequest>,
 ) -> Result<Response, AuthError> {
     let auth = state.required()?;
     auth.csrf(&headers)?;
@@ -529,17 +517,10 @@ async fn oidc_login(
         .into_response())
 }
 
-#[derive(Deserialize)]
-struct Callback {
-    state: String,
-    code: Option<String>,
-    error: Option<String>,
-}
-
 async fn oidc_callback(
     State(state): State<AuthState>,
     headers: HeaderMap,
-    Query(callback): Query<Callback>,
+    Query(callback): Query<OidcCallbackQuery>,
 ) -> Result<Response, AuthError> {
     let auth = state.required()?;
     let browser_url = auth.browser_url(&headers);

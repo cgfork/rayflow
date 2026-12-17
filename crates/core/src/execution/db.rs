@@ -749,7 +749,7 @@ where
 
 impl<E: Executor> Poller<Task> for E {
     const EVENT_NAME: &'static str = "task";
-    type Err = Error;
+    type Err = toasty::Error;
 
     async fn poll(
         &mut self,

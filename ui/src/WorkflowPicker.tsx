@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, Loader2, Search, Workflow, X } from 'lucide-react';
-import { api } from './api';
+import { readGraphPage } from './graphApi';
 import { ErrorBanner, UuidText } from './components';
 import type { Graph, Page } from './types';
 import './WorkflowPicker.css';
@@ -31,7 +31,7 @@ export default function WorkflowPicker({ value, onChange }: {
       let before: number | null = null;
       try {
         do {
-          const page: Page<Graph> = await api(`/graphs?limit=200${before === null ? '' : `&before=${before}`}`, { signal: controller.signal });
+          const page: Page<Graph> = await readGraphPage(`/graphs?limit=200${before === null ? '' : `&before=${before}`}`, { signal: controller.signal });
           if (controller.signal.aborted) return;
           for (const graph of page.items) {
             const previous = workflows.get(graph.id);

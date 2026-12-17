@@ -7,7 +7,7 @@ use std::{path::PathBuf, pin::Pin};
 
 use futures_util::Stream;
 use jiff::Timestamp;
-use scheduler::Job;
+use rayflow_core::scheduler::domain::Job;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

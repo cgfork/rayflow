@@ -1,14 +1,9 @@
 use super::{JobTransfer, artifact, check_digest};
-use crate::{
-    client::{AssetTransfer, Transfer},
-    errors::Error,
-};
+use crate::errors::Error;
 use catalog::{PresignOperation, PresignedUrl, path::validate_relative_path};
-use graph::{
-    types::{AssetRef, Node},
-    validator::validate_assets,
-};
-use scheduler::Job;
+use rayflow_api::{asset::AssetTransfer, run::Transfer};
+use rayflow_core::graph::{Asset as AssetRef, domain::node::Node};
+use rayflow_core::scheduler::domain::Job;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use tokio::{
@@ -16,6 +11,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
 };
 use uuid::Uuid;
+use workflow::graph::validate_assets;
 
 mod cache;
 
@@ -42,7 +38,7 @@ impl JobTransfer {
         }
         validate_assets(node).map_err(|error| artifact(error.to_string()))?;
 
-        let root = self.ensure_job_asset_dir(job.uuid).await?;
+        let root = self.ensure_job_asset_dir(job.id).await?;
         // A pre-start retry replaces the job's aliases and releases stale pins.
         fs::remove_dir_all(&root).await?;
         fs::create_dir(&root).await?;
@@ -51,18 +47,18 @@ impl JobTransfer {
         let cache = AssetCache::new(settings);
         cache.initialize().await?;
         for asset in &node.assets {
-            let destination = root.join(&asset.file_name);
+            let destination = root.join(&asset.asset_name);
             let entry = cache.lock_asset(asset.asset_id).await?;
             let (source, publish_to) = match entry.verified_file().await? {
                 Some(path) => (path, None),
                 None => {
-                    let grant = self.asset_grant(job.uuid, asset).await?;
+                    let grant = self.asset_grant(job.id, asset).await?;
                     let path = entry.staging_path();
                     if let Some(source) = &settings.asset_source_dir {
                         stage_mounted_asset(source, &grant, &path).await?;
                     } else {
                         let download = AssetDownload {
-                            job_id: job.uuid,
+                            job_id: job.id,
                             asset,
                             sha256: &grant.sha256,
                         };
@@ -87,7 +83,7 @@ impl JobTransfer {
     async fn asset_grant(&self, job_id: Uuid, asset: &AssetRef) -> Result<AssetTransfer, Error> {
         let grant = self
             .client
-            .download_asset(job_id, self.agent_id, &asset.file_name)
+            .download_asset(job_id, self.agent_id, &asset.asset_name)
             .await?;
         if grant.asset_id != asset.asset_id
             || grant.transfer.presigned.operation != PresignOperation::Download
@@ -96,7 +92,7 @@ impl JobTransfer {
         {
             return Err(artifact(format!(
                 "invalid download grant for asset {}",
-                asset.file_name
+                asset.asset_name
             )));
         }
         Ok(grant)
@@ -117,7 +113,7 @@ impl JobTransfer {
         {
             return Err(artifact(format!(
                 "download grant changed the pinned version for asset {}",
-                download.asset.file_name
+                download.asset.asset_name
             )));
         }
         Ok(grant.transfer.presigned)

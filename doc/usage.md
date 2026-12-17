@@ -77,6 +77,12 @@ and `/job/result/commit`.
 Migration 26 names existing node configs `default` and allows additional
 named configs for each node version while preserving job references.
 
+Migration 32 moves jobs to core's resource tiers and config snapshots and
+creates the job-result log. Drain pending legacy task events and dry-run commands
+before stopping the old pilot. Upgrade the server, pilot, and agents together
+after running `./init-db.sh`. Agent workdirs use the new job payload, so finish
+in-flight work with the old agent before switching binaries.
+
 Do not commit credentials in `rayflow.yaml`. Use an environment variable or a
 local, untracked configuration file for `database_url`.
 
@@ -381,7 +387,7 @@ Start a run uses the selected workflow's latest published version. Publishing
 snapshots node settings into versioned execution configuration, so each run
 uses the settings from its pinned graph version.
 
-Node execution settings are stored together under `settings`:
+The graph API reads and writes core DAGs. Node execution settings are stored together under `settings`:
 
 ```json
 {
@@ -390,10 +396,11 @@ Node execution settings are stored together under `settings`:
       "image": "alpine:3.21",
       "command": ["sh", "-c", "echo hello"],
       "env": ["MODE=batch"],
-      "working_dir": "/tmp"
+      "working_dir": "/tmp",
+      "cpu_millicores": 1000,
+      "memory_bytes": 268435456,
+      "timeout": "10s"
     },
-    "resource": { "cpu_cores": 1, "memory_bytes": 268435456 },
-    "timeout": "10s",
     "overrides": {
       "long": {
         "annotation_match": "has(annotations.priority) && annotations.priority == 'high'",
@@ -406,11 +413,11 @@ Node execution settings are stored together under `settings`:
 
 Docker requires `image`. `command`, `env`, and `working_dir` are optional.
 The JSON editor for base and override settings preserves additional keys. The
-Docker provider uses these four fields and applies CPU/memory limits from `resource`.
+Docker provider applies the CPU and memory limits pinned in the dispatched job.
 The UI displays memory in MiB. JSON stores bytes. Set
-`settings.resource.gpu_memory_bytes` to a positive byte count to request GPU
+`settings.config.gpu_memory_bytes` to a positive byte count to request GPU
 memory, or leave the GPU memory field blank for CPU-only jobs. When polling for
-work, the agent chooses the device with the smallest available VRAM budget
+work, the server chooses the device with the smallest available VRAM budget
 that fits the request, breaking ties by CDI name. Jobs share a device when
 their reservations fit. Each job reserves memory on a single device, and
 Docker exposes that device through CDI. The workload controls its own GPU
@@ -422,10 +429,9 @@ active polls do not extend it. Older graph JSON without settings remains
 readable but needs valid settings before republishing.
 
 Publishing creates a `default` config and one config for each key in
-`settings.overrides`. Each override can supply `annotation_match`, `config`,
-`resource`, or `timeout`. Omitted settings inherit the base values. A supplied
-`config` replaces the base JSON object as a whole. A supplied `resource`
-replaces all base resource values, including the optional GPU memory request.
+`settings.overrides`. Each override can supply `annotation_match` and any
+fields from `settings.config`. Core merges overrides into the base config.
+To clear an inherited GPU reservation, set `gpu_memory_bytes` to null.
 A nonempty `annotation_match` must be a Google CEL expression of at most
 255 bytes with a boolean result.
 It matches when it evaluates to `true` over the run's `annotations` map of
@@ -438,7 +444,10 @@ matches, the job uses `default` from the node run's graph version.
 Rewrite existing JSONPath expressions in the draft and publish a new version
 to use CEL. Job creation skips older stored JSONPath predicates.
 
-Choose an input's source from another node's declared outputs. Selection creates
+In the DAG payload, an input contains the producer UUID as `node_id` and the
+producer's `output` with `name` and `kind`. The agent stages each input under
+that output name and requires it before running the job. Choose an input's source
+from another node's declared outputs. Selection creates
 the dependency when needed and excludes sources that would create a cycle.
 Producer and output renames update references; removing an output clears its
 bindings so they must be selected again before publishing. Unused outputs remain
@@ -526,7 +535,6 @@ The service endpoints are:
 | `POST` | `/api/v1/runs/rerun` | Rerun one node; body has `data_id`, `graph_id`, and `node`. |
 | `POST` | `/api/v1/runs/upgrade` | Upgrade an existing run; body has `data_id`, `graph_id`, the newer published `version`, and a `node` selected from the shared nodes. |
 | `POST` | `/api/v1/runs/resume` | Resume one pending node; body has `data_id`, `graph_id`, and `node`. |
-| `POST` | `/api/v1/runs/dryrun` | Prepare targets while mocking predecessors; body has `data_id`, `graph_id`, and optional `nodes`. |
 | `GET` | `/api/v1/runs/graph_state` | Read state with `data_id` and `graph_id` query parameters. |
 | `GET` | `/api/v1/graphs/{graph_id}/draft` | Read the editable graph draft. |
 | `PUT` | `/api/v1/graphs/{graph_id}/draft` | Create or replace the draft. |
@@ -693,7 +701,8 @@ the published version. Publishing does not delete the draft.
 zero and `poll_timeout`; `0` performs an immediate poll. When omitted or null,
 the server chooses a random wait in the half-open range
 `[poll_timeout / 2, poll_timeout)`. The response includes a `jobs` array of
-claimed jobs and can include `gpu_offers` for scheduled GPU work.
+claimed jobs with a UUID `id`, pinned graph version and node, effective `config`,
+`required_cpu_millicores`, byte requirements, and `expired_at`.
 
 When no jobs are available, the server retries short, independent database
 transactions at `poll_retry_interval` until the deadline. It never holds a
@@ -702,30 +711,17 @@ server returns after one attempt so lease acknowledgements and lost claims are
 not delayed. Keep one outstanding poll per agent ID and set client, proxy, and
 server timeouts above the long-poll wait plus request-processing time.
 
-CPU-only jobs can be claimed in a single poll. The agent advertises GPU
-capacity through the optional top-level `gpu_devices` array. Each entry
-contains a `cdi_device` name and its total `memory_bytes` budget.
-
-For new GPU jobs, the server can return `gpu_offers` containing `jobs` entries
-with `job_id` and `required_gpu_memory_bytes`, and `devices` entries with
-`cdi_device` and `memory_bytes`. Here `memory_bytes` is the remaining budget
-after accounting for existing claims. Offers return immediately and do not
-start a job lease.
-
-The agent chooses a device for each job it can fit and submits a follow-up
-poll with the same inventory and an optional top-level `gpu_choices` array of
-`{ "job_id": "...", "cdi_device": "..." }` entries. This poll returns after one
-attempt. The server checks that each job is still scheduled and that the chosen
-device still has capacity before claiming it. The agent starts jobs in the
-response's top-level `jobs` array. The server records each selected device in
-`assigned_gpu_cdi_device` and reuses that assignment on redelivery.
+Advertise each GPU in `gpu_devices` with its `cdi_device` name and total
+`memory_bytes`. The server selects a device with sufficient free memory and
+returns its name in `assigned_gpu_cde_device` on the claimed job. Redelivery
+retains the original device.
 
 Jobs are delivered at least once, so agents must tolerate redelivery. Active
 job IDs are excluded from delivery and do not renew their expiry. Job expiry
-comes from the pinned `node_config.lease`. The server and pilot require that lease.
+comes from the dispatched job’s `lease_ms` snapshot.
 
 Terminal job actions accept `{ "job_id": "...", "agent_id": "..." }` and append
-the corresponding task event. Repeating a terminal action does not append a
+the corresponding job result. Repeating a terminal action does not append a
 duplicate event. A yielded job releases its claim and moves the node to
 `Pending`; `POST /api/v1/runs/resume` creates the next task.
 
@@ -859,14 +855,13 @@ paths, including resumed jobs that share a run or node-run. Artifact data
 stays available for upload retries until the cleanup sweep.
 
 Declare each output as `File` or `Directory` on the producer node and bind
-downstream inputs with `source: "producer.output_name"`. In containers, read from
-`$RAYFLOW_INPUT_DIR/<input.file_name>` and write to
-`$RAYFLOW_OUTPUT_DIR/<output.file_name>` (respectively `/data/inputs` and
+downstream inputs to that producer and output. In containers, read from
+`$RAYFLOW_INPUT_DIR/<input.output.name>` and write to
+`$RAYFLOW_OUTPUT_DIR/<output.name>` (respectively `/data/inputs` and
 `/data/outputs`). Directory outputs contain any number of files and include an
-internal `.rayflow-directory.json` manifest. Legacy graph definitions with
-`multiple: true` load as `Directory` outputs. The agent downloads inputs before
-execution and uploads outputs before reporting success, with durable
-checkpoints for retries.
+internal `.rayflow-directory.json` manifest. The agent downloads every declared
+input before execution and uploads outputs before reporting success, with
+durable checkpoints for retries.
 
 Docker jobs receive the job directory as a read-only `/rayflow` mount. The
 container can read `/rayflow/job.json` and the pinned `/rayflow/graph.json`;
@@ -899,7 +894,7 @@ runner exposes the mounted metadata as `rayflow.job`, `rayflow.graph`, and
 
 | Lua function | Behavior |
 | --- | --- |
-| `rayflow.input_path(name[, member])` | Resolve a staged input or a member of a directory input. An absent optional input returns `nil`. |
+| `rayflow.input_path(name[, member])` | Resolve a staged input or a member of a directory input. A missing input raises an error. |
 | `rayflow.list_input(name)` | Read a directory input's manifest entries. |
 | `rayflow.output_path(name[, member])` | Resolve an output and create any required parent directories. |
 | `rayflow.asset_path(name)` | Resolve a staged shared asset relative to `RAYFLOW_ASSET_DIR`. |

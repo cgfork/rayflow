@@ -40,7 +40,8 @@ fn runs_a_pinned_script_asset_and_copies_binary_artifacts() {
         assert(rayflow.job.custom == "task metadata")
         assert(rayflow.graph.version == 3 and rayflow.node.name == "process")
         assert(rayflow.asset_path("task.lua") == arg[0])
-        assert(rayflow.input_path("optional.txt") == nil)
+        local ok, err = pcall(rayflow.input_path, "missing.txt")
+        assert(not ok and tostring(err):find("required input is missing", 1, true))
         assert(not pcall(rayflow.input_path, "bundle", "../outside"))
         local entries = rayflow.list_input("bundle")
         assert(#entries == 1 and entries[1].path == "content.bin")
@@ -54,8 +55,7 @@ fn runs_a_pinned_script_asset_and_copies_binary_artifacts() {
     .unwrap();
     let job = |version: u64| {
         serde_json::json!({
-            "node_run": {"graph_id": GRAPH, "node_id": NODE, "version": version},
-            "run": {"version": 4},
+            "graph_id": GRAPH, "node_id": NODE, "version": version,
             "custom": "task metadata"
         })
     };
@@ -65,11 +65,11 @@ fn runs_a_pinned_script_asset_and_copies_binary_artifacts() {
         "nodes": [{
             "id": NODE, "name": "process", "node_type": "docker",
             "inputs": [
-                {"file_name":"bundle", "source":"package.bundle", "required":true},
-                {"file_name":"optional.txt", "source":"package.optional.txt", "required":false}
+                {"node_id": GRAPH, "output": {"name": "bundle", "kind": "Directory"}},
+                {"node_id": GRAPH, "output": {"name": "missing.txt", "kind": "File"}}
             ],
-            "outputs": [{"file_name":"result", "kind":"Directory"}],
-            "assets": [{"file_name":"task.lua", "asset_id":"dddddddd-0000-4000-8000-000000000003"}]
+            "outputs": [{"name":"result", "kind":"Directory"}],
+            "assets": [{"asset_name":"task.lua", "asset_id":"dddddddd-0000-4000-8000-000000000003"}]
         }]
     });
     fs::write(root.join("graph.json"), serde_json::to_vec(&graph).unwrap()).unwrap();

@@ -13,7 +13,7 @@ node and edge iteration, mutation, and derived predecessor/successor queries.
 - graphs that do not contain exactly one root node.
 
 Unused outputs are not validation errors. `validator::unreferenced_outputs` reports
-them by matching input sources in `node_name.file_name` form. Optional inputs count
+them by matching input sources in `node_name.file_name` form. Inputs count
 as references when they name an output.
 
 `toasty::Db` and `toasty::Transaction` implement `GraphStore` and
@@ -93,14 +93,13 @@ iterator.
 
 ## Commands
 
-Commands are applied by `runtime::CommandApply`:
+Commands are applied by `core::execution::db::RunExecutor`:
 
 | Command | Effect |
 | --- | --- |
 | `Start { nodes }` | Creates a run and initial ready node runs; empty `nodes` select graph roots. |
 | `Rerun { node }` | Advances the run revision and creates a ready node run and task. |
 | `Upgrade { version, node }` | Pins a newer published version and reruns the selected shared node at one new revision. |
-| `Dryrun { nodes }` | Mocks non-target predecessors as succeeded and prepares targets. |
 | `Run { node }` | Changes `Ready` to `Running` without creating another task. |
 | `Pend { node }` | Changes `Ready` or `Running` to `Pending` after a yield. |
 | `Resume { node }` | Changes `Pending` to `Ready` and emits a new task. |

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { toDag } from '../src/graphApi';
 import type { Graph, Run } from '../src/types';
 
 const first: Graph = {
@@ -18,10 +19,10 @@ async function mock(page: Page) {
   await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
   await page.route('**/api/v1/auth/providers', (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route('**/api/v1/health', (route) => route.fulfill({ body: 'ok' }));
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [first, { ...first, name: 'Previous pipeline name', version: 1 }], next_cursor: 42 } }));
-  await page.route('**/api/v1/graphs?limit=200&before=42', (route) => route.fulfill({ json: { items: [second, { ...first, version: 2 }], next_cursor: null } }));
+  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [first, { ...first, name: 'Previous pipeline name', version: 1 }].map(toDag), next_cursor: 42 } }));
+  await page.route('**/api/v1/graphs?limit=200&before=42', (route) => route.fulfill({ json: { items: [second, { ...first, version: 2 }].map(toDag), next_cursor: null } }));
   for (const workflow of [first, second]) {
-    await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: workflow }));
+    await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: toDag(workflow) }));
   }
   await page.route(`**/api/v1/runs?graph_id=${first.id}&limit=50`, (route) => route.fulfill({ json: { items: [firstRun], next_cursor: 8 } }));
   await page.route(`**/api/v1/runs?graph_id=${first.id}&limit=50&before=8`, (route) => route.fulfill({ json: { items: [olderRun], next_cursor: null } }));
@@ -189,7 +190,7 @@ test('Workflow loading errors can be retried without requesting unfiltered runs'
   let fail = true;
   await page.route('**/api/v1/graphs?limit=200', (route) => fail
     ? route.fulfill({ status: 500, json: { error: 'Unable to load workflows' } })
-    : route.fulfill({ json: { items: [first], next_cursor: null } }));
+    : route.fulfill({ json: { items: [first].map(toDag), next_cursor: null } }));
   await page.goto('/#/runtime');
   await page.getByRole('combobox', { name: 'Search workflows' }).click();
   await expect(page.getByRole('alert')).toContainText('Unable to load workflows');
@@ -205,8 +206,8 @@ test('The workflow selector fits narrow screens and keeps the selected workflow 
   await page.setViewportSize({ width, height: 844 });
   await mock(page);
   const workflow = { ...first, name: 'DailyDataPipelineWithAVeryLongWorkflowNameThatStillFitsInTheHeader' };
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [workflow, second], next_cursor: null } }));
-  await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: workflow }));
+  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [workflow, second].map(toDag), next_cursor: null } }));
+  await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: toDag(workflow) }));
   await page.goto('/#/runtime');
   await choose(page, workflow);
   await expect(page.locator('.workflow-picker-selected')).toBeVisible();

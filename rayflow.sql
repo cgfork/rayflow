@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS run (
     data_id    CHAR(36)        NOT NULL DEFAULT '' COMMENT 'data unique identifier',
     graph_id   CHAR(36)        NOT NULL DEFAULT '' COMMENT 'graph unique identifier',
     version    BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'graph version under execution',
-    revision   BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'run revision, incremented on rerun/dryrun',
+    revision   BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'run revision, incremented on rerun',
     created_at DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'creation timestamp',
     updated_at DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT 'last update timestamp',
     PRIMARY KEY (id),
@@ -99,7 +99,7 @@ CREATE TABLE IF NOT EXISTS node_run (
     graph_id   CHAR(36)        NOT NULL DEFAULT '' COMMENT 'graph unique identifier',
     version    BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'graph version used by the owning run',
     node_id    CHAR(36)        NOT NULL DEFAULT '' COMMENT 'node unique identifier',
-    revision   BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'node revision, incremented on rerun/dryrun',
+    revision   BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'node revision, incremented on rerun',
     status     VARCHAR(16)     NOT NULL DEFAULT 'Ready' COMMENT 'node status',
     ineffective INT UNSIGNED  NOT NULL DEFAULT 0 COMMENT 'invalidated by an upstream rerun or upgrade',
     created_at DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'creation timestamp',
@@ -131,9 +131,14 @@ CREATE TABLE IF NOT EXISTS job (
     uuid           CHAR(36)        NOT NULL DEFAULT '' COMMENT 'job unique identifier',
     task_id        CHAR(36)        NOT NULL DEFAULT '' COMMENT 'task unique identifier',
     run_id         CHAR(36)        NOT NULL DEFAULT '' COMMENT 'owning run uuid',
-    node_run_id    CHAR(36) NOT NULL COMMENT 'UUID of the owning node run',
-    node_config_id CHAR(36) NOT NULL COMMENT 'referenced node config uuid',
-    run_config_id  CHAR(36) NOT NULL COMMENT 'referenced run config uuid',
+    node_run_id    CHAR(36) NULL COMMENT 'legacy node run reference',
+    node_config_id CHAR(36) NULL COMMENT 'legacy node config reference',
+    run_config_id  CHAR(36) NULL COMMENT 'legacy run config reference',
+    spec           VARCHAR(64) COLLATE utf8mb4_bin NOT NULL DEFAULT '',
+    priority       INT NOT NULL DEFAULT 0,
+    config         JSON NOT NULL DEFAULT (CAST('null' AS JSON)),
+    lease_ms       BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    required_cpu_millicores BIGINT UNSIGNED NOT NULL DEFAULT 0,
     status         VARCHAR(16)     NOT NULL DEFAULT 'Scheduled' COMMENT 'Scheduled, Polled, Yielded, Succeeded, Failed, or Terminated',
     required_cpu_cores INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'CPU requirement in cores',
     required_memory_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'memory requirement in bytes',
@@ -154,8 +159,20 @@ CREATE TABLE IF NOT EXISTS job (
     KEY idx_job_run_id (run_id),
     KEY idx_job_node_run_id (node_run_id),
     KEY idx_job_node_config_id (node_config_id),
-    KEY idx_job_run_config_id (run_config_id)
+    KEY idx_job_run_config_id (run_config_id),
+    KEY idx_job_scheduled_spec (status, spec, priority DESC, id)
 ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'job execution instance referencing its logical task, run, node run and configurations';
+
+CREATE TABLE IF NOT EXISTS job_result (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    uuid VARCHAR(36) NOT NULL,
+    job_id VARCHAR(36) NOT NULL,
+    action VARCHAR(16) NOT NULL,
+    created_at DATETIME(6) NOT NULL,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_job_result_uuid (uuid),
+    KEY idx_job_result_job_id (job_id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE IF NOT EXISTS job_artifact (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -183,16 +200,16 @@ CREATE TABLE IF NOT EXISTS command_entry (
 
 CREATE TABLE IF NOT EXISTS command_result (
     id             BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'auto increment primary key',
-    command_id     CHAR(36)        NOT NULL COMMENT 'failed command unique identifier',
-    command_offset BIGINT UNSIGNED NOT NULL COMMENT 'failed command log offset',
+    command_id     CHAR(36)        NOT NULL COMMENT 'command unique identifier',
+    command_offset BIGINT UNSIGNED NOT NULL COMMENT 'command log offset',
     data_id        CHAR(36)        NOT NULL COMMENT 'data unique identifier',
     graph_id       CHAR(36)        NOT NULL COMMENT 'graph unique identifier',
-    error_code     VARCHAR(64)     NOT NULL COMMENT 'stable Rayflow error code',
-    error_message  TEXT            NOT NULL COMMENT 'permanent command application error message',
-    created_at     DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'failure recording timestamp',
+    error_code     VARCHAR(64)     NOT NULL COMMENT 'stable Rayflow error code, empty on success',
+    error_message  TEXT            NOT NULL COMMENT 'command application error message, empty on success',
+    created_at     DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'command result recording timestamp',
     PRIMARY KEY (id),
     UNIQUE KEY uk_command_result_command_id (command_id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'permanently failed command results';
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COMMENT = 'command application results';
 
 CREATE TABLE IF NOT EXISTS task_event (
     id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'auto increment primary key, used as the event offset',

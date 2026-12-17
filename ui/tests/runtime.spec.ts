@@ -1,4 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { encodeRunView } from './graphFixtures';
+import { toDag } from '../src/graphApi';
 import { readFile } from 'node:fs/promises';
 import type { Graph, GraphNode, Job, NodeRun, Run, RunArchiveTransfer, RunView } from '../src/types';
 import { expectDrawerAlignedWithInspector } from './drawer';
@@ -46,8 +48,8 @@ const view: RunView = { run, graph, node_runs: [[succeeded, prepareResult], [pen
 async function mockRuntime(page: Page) {
   await page.route('**/api/v1/auth/providers', (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route('**/api/v1/health', (route) => route.fulfill({ body: 'ok' }));
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [graph], next_cursor: null } }));
-  await page.route(`**/api/v1/graphs/${graph.id}`, (route) => route.fulfill({ json: graph }));
+  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [graph].map(toDag), next_cursor: null } }));
+  await page.route(`**/api/v1/graphs/${graph.id}`, (route) => route.fulfill({ json: toDag(graph) }));
   await page.route(`**/api/v1/runs?graph_id=${graph.id}&limit=50`, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
   await page.route('**/api/v1/runs/*/node-runs/*/artifacts/*', (route) => route.fulfill({ json: null }));
 }
@@ -66,7 +68,7 @@ function inspectRun(page: Page) {
 
 test('Node State loads result and usage on selection, manual refresh, and retry', async ({ page }) => {
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: view }));
+  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
   const storageOrigin = 'https://rayflow-archives.example.invalid';
   const makeArchive = (nodeRun: NodeRun, filename: string, body: object) => {
     const key = `/jobs/${nodeRun.uuid}/${filename}`;
@@ -166,7 +168,7 @@ test('Node State matches the Execution Graph height on desktop and the panel lea
   const margin = 8;
   await page.setViewportSize({ width: 1440, height: 1400 });
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: view }));
+  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
   await selectWorkflow(page);
   await inspectRun(page).click();
 
@@ -205,7 +207,7 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
   await mockRuntime(page);
   await page.route(`**${detailPath}`, (route) => fail
     ? route.fulfill({ status: 500, json: { error: 'Unable to load run' } })
-    : route.fulfill({ json: response }));
+    : route.fulfill({ json: encodeRunView(response) }));
   await page.addInitScript((path) => {
     const originalFetch = window.fetch.bind(window);
     window.runDetailSignals = [];
@@ -261,9 +263,9 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
 
 test('Runtime shows node run ports and offers eligible node commands', async ({ page }) => {
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: view }));
+  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
   await page.route('**/api/v1/runs/{rerun,resume,upgrade}', (route) => route.fulfill({ status: 202, json: { id: 1 } }));
-  await page.route(`**/api/v1/graphs?graph_id=${graph.id}&limit=50`, (route) => route.fulfill({ json: { items: [{ ...graph, version: 3 }, graph], next_cursor: null } }));
+  await page.route(`**/api/v1/graphs?graph_id=${graph.id}&limit=50`, (route) => route.fulfill({ json: { items: [{ ...graph, version: 3 }, graph].map(toDag), next_cursor: null } }));
   await page.route(`**/api/v1/graphs/${graph.id}/shared-nodes?from_version=2&version=3`, (route) => route.fulfill({ json: [prepare.id, process.id] }));
   const submit = async (path: string, button: Locator) => {
     const [request] = await Promise.all([page.waitForRequest(`**/api/v1${path}`), button.click()]);
@@ -351,10 +353,11 @@ test('Node file drawers align to the inspector and preserve download eligibility
   const otherFile = 'warehouse manifest.json';
   const pendingOutputs = Array.from({ length: 24 }, (_, index) => ({ file_name: `report-${index + 1}.json`, kind: 'File' as const }));
   const inputNode = { ...process, inputs: [
-    { file_name: fileName, source: 'prepare.counts.csv', required: true, format: 'csv' },
-    { file_name: otherFile, source: 'prepare.manifest.json', required: false, format: 'json' },
+    { file_name: fileName, source: `${prepare.name}.${fileName}` },
+    { file_name: otherFile, source: `${prepare.name}.${otherFile}` },
   ], outputs: pendingOutputs };
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: { ...view, node_runs: [[succeeded, prepareResult], [pending, inputNode]] } }));
+  const producer = { ...prepareResult, outputs: [...prepareResult.outputs, { file_name: fileName, kind: 'File' }, { file_name: otherFile, kind: 'File' }] } satisfies GraphNode;
+  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView({ ...view, node_runs: [[succeeded, producer], [pending, inputNode]] }) }));
   const downloadPath = `**${detailPath}/files/download`;
   const storageOrigin = 'https://rayflow-artifacts.example.invalid';
   const objects = [
@@ -502,7 +505,7 @@ test('Runtime UUIDs reveal and copy the full identifier without opening the run'
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.emulateMedia({ colorScheme: 'light' });
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: view }));
+  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
   await selectWorkflow(page);
   const table = page.getByRole('table');
   for (const [kind, id] of [['run', run.uuid], ['data', run.data_id]]) {

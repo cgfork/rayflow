@@ -5,13 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-event = { workspace = true }
+autopilot = { workspace = true }
+rayflow-core = { workspace = true }
 config = { workspace = true }
 jiff = { workspace = true }
 coordinator = { workspace = true, features = ["mysql"] }
-graph = { workspace = true }
-runtime = { workspace = true }
-scheduler = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 toasty = { workspace = true }
@@ -21,6 +19,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+rayflow-api = { workspace = true }
 agent = { path = "../agent" }
 server = { path = "../server" }
 axum = { workspace = true }

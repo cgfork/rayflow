@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Box, CalendarClock, CalendarPlus, Check, Code2, Copy, Download, GitBranch, GitCompare, LayoutGrid, Link2, Pencil, Plus, Rocket, Save, Star, Trash2, UserPen, UserPlus, Workflow, X } from 'lucide-react';
-import { api, dateTime, send, usePaged } from './api';
+import { dateTime, send, usePaged } from './api';
+import { fromDag, readGraph, readGraphPage, toDag, type Dag } from './graphApi';
 import { NodeAssets } from './Assets';
 import { useAuditActorName } from './audit';
 import { Badge, Empty, ErrorBanner, Loading, Modal, PageHeader, Pagination, Refresh, SearchBox, UuidText } from './components';
@@ -50,7 +51,7 @@ export default function Orchestration({ actor, user, notify, dirtyChanged, openR
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
   const path = tab === 'drafts' ? '/graph_drafts' : versions ? `/graphs?graph_id=${encodeURIComponent(versions.id)}` : '/graphs';
-  const result = usePaged<Graph>(path);
+  const result = usePaged(path, readGraphPage);
   const auditActorName = useAuditActorName(result.data?.items, user);
   const query = search.trim().toLowerCase();
   const filterFavorites = tab === 'drafts' && favoritesOnly;
@@ -107,7 +108,7 @@ export default function Orchestration({ actor, user, notify, dirtyChanged, openR
     setOpening(true); setError(undefined);
     const published = tab === 'published';
     try {
-      const graph = await api<Graph>(published ? `/graphs/${row.id}?version=${row.version}` : `/graphs/${row.id}/draft`);
+      const graph = await readGraph(published ? `/graphs/${row.id}?version=${row.version}` : `/graphs/${row.id}/draft`);
       setEditor({ graph, isNew: published });
     } catch (failure) { setError((failure as Error).message); }
     finally { setOpening(false); }
@@ -273,11 +274,11 @@ function Editor({ initial, isNew, actor, notify, dirtyChanged, close }: { initia
   async function save(publish = false) {
     setBusy(true); setError(undefined);
     try {
-      const savedGraph = normalizeGraph(await send<Graph>(`/graphs/${graph.id}/draft`, { graph, actor }, 'PUT'));
+      const savedGraph = fromDag(await send<Dag>(`/graphs/${graph.id}/draft`, { graph: toDag(graph), actor }, 'PUT'));
       setGraph(savedGraph);
       setSaved(JSON.stringify(savedGraph));
       if (publish) {
-        const published = await send<Graph>(`/graphs/${graph.id}/publish`, { actor });
+        const published = await send<Dag>(`/graphs/${graph.id}/publish`, { actor });
         notify(`Published ${graph.name} · v${published.version}.`);
         setPublishing(false);
       } else notify('Draft saved.');
@@ -316,7 +317,7 @@ function NodeInspector({ node, graph, update, change, remove, disabled }: { node
   }
   function selectOutput(index: number, source: string) {
     const choice = choices.find((item) => item.source === source);
-    const updated = { ...node, inputs: node.inputs.map((input, offset) => offset === index ? { ...input, source, file_name: input.file_name || choice?.output.file_name || '' } : input) };
+    const updated = { ...node, inputs: node.inputs.map((input, offset) => offset === index ? { ...input, source, file_name: choice?.output.file_name ?? '' } : input) };
     const connected = updateGraphNode(graph, updated);
     if (choice && !upstream.has(choice.producer.id)) connected.edges = [...connected.edges, [choice.producer.id, node.id]];
     change(connected);
@@ -347,7 +348,18 @@ function NodeInspector({ node, graph, update, change, remove, disabled }: { node
       <label className="field">Timeout<input aria-label="Timeout" placeholder="10s" value={node.settings.timeout} onChange={(event) => update({ ...node, settings: { ...node.settings, timeout: event.target.value } })} /></label>
     </div>
     <NodeOverrides settings={node.settings} allowGpuMemory={node.node_type === 'docker'} update={(overrides) => update({ ...node, settings: { ...node.settings, overrides: Object.keys(overrides).length ? overrides : undefined } })} />
-    <div className="field-section"><h3>Inputs <button type="button" className="icon-button" aria-label="Add input" onClick={() => update({ ...node, inputs: [...node.inputs, { file_name: '', source: '', required: true, format: null }] })}><Plus size={15} /></button></h3>{node.inputs.length === 0 && <p className="muted small-text">No inputs.</p>}{node.inputs.map((input, index) => <div className="port-form" key={index}><div className="actions"><input aria-label={`Input ${index + 1} file name`} placeholder="File name" value={input.file_name} onChange={(event) => update({ ...node, inputs: node.inputs.map((item, offset) => offset === index ? { ...item, file_name: event.target.value } : item) })} /><button type="button" className="icon-button" aria-label={`Remove input ${index + 1}`} onClick={() => update({ ...node, inputs: node.inputs.filter((_, offset) => offset !== index) })}><X size={14} /></button></div><select aria-label={`Input ${index + 1} source`} value={input.source} onChange={(event) => selectOutput(index, event.target.value)}><option value="">Select output</option>{input.source && !choices.some((choice) => choice.source === input.source) && <option value={input.source} disabled>{input.source} (unavailable)</option>}{choices.map((choice) => <option key={choice.source} value={choice.source}>{choice.source}</option>)}</select><input aria-label={`Input ${index + 1} format`} placeholder="Format (optional)" value={input.format ?? ''} onChange={(event) => update({ ...node, inputs: node.inputs.map((item, offset) => offset === index ? { ...item, format: event.target.value || null } : item) })} /><label className="checkbox"><input type="checkbox" checked={input.required} onChange={(event) => update({ ...node, inputs: node.inputs.map((item, offset) => offset === index ? { ...item, required: event.target.checked } : item) })} />Required</label></div>)}</div>
+    <div className="field-section">
+      <h3>Inputs <button type="button" className="icon-button" aria-label="Add input" onClick={() => update({ ...node, inputs: [...node.inputs, { file_name: '', source: '' }] })}><Plus size={15} /></button></h3>
+      {node.inputs.length === 0 && <p className="muted small-text">No inputs.</p>}
+      {node.inputs.map((input, index) => <div className="port-form actions" key={index}>
+        <select aria-label={`Input ${index + 1} source`} value={input.source} onChange={(event) => selectOutput(index, event.target.value)}>
+          <option value="">Select output</option>
+          {input.source && !choices.some((choice) => choice.source === input.source) && <option value={input.source} disabled>{input.source} (unavailable)</option>}
+          {choices.map((choice) => <option key={choice.source} value={choice.source}>{choice.source}</option>)}
+        </select>
+        <button type="button" className="icon-button" aria-label={`Remove input ${index + 1}`} onClick={() => update({ ...node, inputs: node.inputs.filter((_, offset) => offset !== index) })}><X size={14} /></button>
+      </div>)}
+    </div>
     <div className="field-section">
       <h3>Outputs <button type="button" className="icon-button" aria-label="Add output" onClick={() => update({ ...node, outputs: [...node.outputs, { file_name: '', kind: 'File' }] })}><Plus size={15} /></button></h3>
       {node.outputs.length === 0 && <p className="muted small-text">No outputs defined.</p>}
@@ -415,7 +427,7 @@ function JsonEditor({ value, close, apply, graphId }: { value: string; close: ()
           if (!settings || !isJsonObject(settings.config) || !isDraftResource(settings.resource) || typeof settings.timeout !== 'string') throw new Error('Node settings need a JSON config object, resource.cpu_cores, resource.memory_bytes, and a duration-string timeout. GPU memory must be positive whole bytes when specified.');
           if (settings.overrides !== undefined && (!isJsonObject(settings.overrides) || !Object.values(settings.overrides).every(isDraftOverride))) throw new Error('Node overrides must be an object keyed by override name. Each override can specify annotation_match, config, resource, and timeout.');
         }
-        if (node.inputs.some((input) => !input || typeof input.file_name !== 'string' || typeof input.source !== 'string' || typeof input.required !== 'boolean' || !(input.format === null || typeof input.format === 'string'))) throw new Error('Inputs need file_name, source, required, and format (string or null).');
+        if (node.inputs.some((input) => !input || typeof input.file_name !== 'string' || typeof input.source !== 'string')) throw new Error('Inputs need a producer output and its file name.');
         if (node.outputs.some((output) => !output || typeof output.file_name !== 'string' || !['File', 'Directory'].includes(output.kind))) throw new Error('Outputs need file_name and kind (File or Directory).');
         if (node.assets !== undefined && (!Array.isArray(node.assets) || node.assets.some((asset) => !asset || typeof asset.file_name !== 'string' || typeof asset.asset_id !== 'string' || !uuid.test(asset.asset_id)))) throw new Error('Assets need file_name and an asset_id UUID.');
       }

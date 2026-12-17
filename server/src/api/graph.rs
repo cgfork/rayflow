@@ -1,14 +1,19 @@
 //! Published graphs, editable drafts, and publication endpoints.
 
-use ::graph::GraphStore;
-use ::graph::types::DAG;
+pub use rayflow_api::graph::{
+    GraphDiffQuery, ListGraphsQuery, PublishGraphDraftRequest, ReadGraphQuery, SharedNodesQuery,
+    WriteGraphDraftRequest,
+};
+
 use axum::extract::{Path, Query, State};
 use axum::{
     Extension, Json, Router,
     routing::{get, post},
 };
 use axum::{http::StatusCode, response::IntoResponse};
-use serde::Deserialize;
+use rayflow_api::graph::GraphComparison;
+use rayflow_core::graph::GraphStore;
+use rayflow_core::graph::domain::dag::DAG;
 use uuid::Uuid;
 
 use crate::app::{App, AppError, Page, PageQuery};
@@ -36,12 +41,6 @@ where
         .route("/graphs/{graph_id}/diff", get(compare_graphs::<S>))
 }
 
-#[derive(Debug, Deserialize)]
-pub struct SharedNodesQuery {
-    pub from_version: u64,
-    pub version: u64,
-}
-
 async fn shared_nodes<S>(
     Path(graph_id): Path<Uuid>,
     Query(query): Query<SharedNodesQuery>,
@@ -57,18 +56,11 @@ where
         .map(Json)
 }
 
-#[derive(Debug, Deserialize)]
-struct GraphDiffQuery {
-    from_graph_id: Option<Uuid>,
-    from_version: u64,
-    version: u64,
-}
-
 async fn compare_graphs<S>(
     Path(graph_id): Path<Uuid>,
     Query(query): Query<GraphDiffQuery>,
     State(app): State<App<S>>,
-) -> Result<impl IntoResponse, AppError>
+) -> Result<Json<GraphComparison>, AppError>
 where
     S: GraphStore<Uuid, G = DAG> + Clone,
     S::load(..): Send,
@@ -84,11 +76,6 @@ where
     .map(Json)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListGraphsQuery {
-    pub graph_id: Option<Uuid>,
-}
-
 async fn list_graphs<S>(
     State(app): State<App<S>>,
     Query(page): Query<PageQuery>,
@@ -100,14 +87,6 @@ where
     S::Err: Send + Sync + 'static,
 {
     app.list_graphs(page, query.graph_id).await.map(Json)
-}
-
-/// Optional version selector for a published graph read.
-#[derive(Debug, Default, Deserialize)]
-pub struct ReadGraphQuery {
-    /// Loads this exact graph version. When omitted, the store loads its latest
-    /// published version.
-    pub version: Option<u64>,
 }
 
 async fn read_graph<S>(
@@ -130,29 +109,11 @@ async fn list_drafts<S>(
     app.list_drafts(page).await.map(Json)
 }
 
-/// Request body for writing a graph draft.
-#[derive(Debug, Deserialize)]
-pub struct WriteGraphDraftRequest {
-    /// Complete graph definition to store as the draft.
-    pub graph: DAG,
-    /// Actor recorded in `updated_by` or `created_by`.
-    #[serde(default)]
-    pub actor: String,
-}
-
-/// Request body for publishing a graph draft.
-#[derive(Debug, Deserialize)]
-pub struct PublishGraphDraftRequest {
-    /// Actor recorded in the published graph audit fields.
-    #[serde(default)]
-    pub actor: String,
-}
-
 async fn read_graph_draft<S>(
     Path(graph_id): Path<Uuid>,
     State(state): State<App<S>>,
 ) -> Result<Json<DAG>, AppError> {
-    Ok(Json(state.read_graph_draft(graph_id).await?))
+    state.read_graph_draft(graph_id).await.map(Json)
 }
 
 async fn write_graph_draft<S>(

@@ -5,7 +5,8 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use rayflow_api::ErrorBody;
+use rayflow_core::pagination::InvalidPage;
 use uuid::Uuid;
 
 /// Error returned by an app operation.
@@ -68,50 +69,24 @@ pub enum AppError {
     GraphDraftNotFound(Uuid),
     /// The draft cannot be published because it is not a valid graph.
     #[error("invalid graph: {0}")]
-    InvalidGraph(#[source] graph::validator::WorkflowValidationError),
+    InvalidGraph(String),
     /// The graph store returned an error.
     #[error("graph: {0}")]
     Graph(Box<dyn std::error::Error + Send + Sync>),
     /// The backend returned an error.
     #[error(transparent)]
-    Backend(#[from] runtime::Error),
-    /// Job persistence failed.
-    #[error(transparent)]
-    Scheduled(scheduler::Error),
+    Backend(#[from] rayflow_core::errors::Error),
 }
 
-impl From<event::Error> for AppError {
-    fn from(error: event::Error) -> Self {
-        match error {
-            event::Error::TaskNotFound(id) => Self::TaskNotFound(id),
-            error => Self::Backend(error.into()),
-        }
-    }
-}
-
-impl From<scheduler::Error> for AppError {
-    fn from(error: scheduler::Error) -> Self {
-        match error {
-            scheduler::Error::AgentJobNotFound(job_id) => Self::JobNotFound(job_id),
-            scheduler::Error::JobConflict(job_id) => Self::JobConflict(job_id),
-            error => Self::Scheduled(error),
-        }
+impl From<InvalidPage> for AppError {
+    fn from(error: InvalidPage) -> Self {
+        Self::InvalidRequest(error.to_string())
     }
 }
 
 impl From<toasty::Error> for AppError {
     fn from(error: toasty::Error) -> Self {
         Self::Backend(error.into())
-    }
-}
-
-impl From<graph::store::Error> for AppError {
-    fn from(error: graph::store::Error) -> Self {
-        match error {
-            graph::store::Error::DraftNotFound(graph_id) => Self::GraphDraftNotFound(graph_id),
-            graph::store::Error::InvalidDraft(error) => Self::InvalidGraph(error),
-            error => Self::Graph(Box::new(error)),
-        }
     }
 }
 
@@ -162,7 +137,6 @@ impl AppError {
             Self::InvalidGraph(_) => (Status::BAD_REQUEST, "RAYFLOW_INVALID_GRAPH"),
             Self::Graph(error) => graph_error(error.as_ref()),
             Self::Backend(error) => runtime_error(error),
-            Self::Scheduled(error) => scheduler_error(error),
         }
     }
 }
@@ -173,21 +147,12 @@ impl IntoResponse for AppError {
         (
             status,
             Json(ErrorBody {
-                error_code,
+                error_code: error_code.into(),
                 error: self.to_string(),
             }),
         )
             .into_response()
     }
-}
-
-/// JSON body returned by an application operation that failed.
-#[derive(Debug, Serialize)]
-pub struct ErrorBody {
-    /// Stable business code, independent of the HTTP status and message wording.
-    pub error_code: &'static str,
-    /// Human-readable error message.
-    pub error: String,
 }
 
 fn catalog_error(error: &::catalog::Error) -> (StatusCode, &'static str) {
@@ -231,86 +196,64 @@ fn storage_error(error: &(dyn std::error::Error + 'static)) -> (StatusCode, &'st
 }
 
 fn graph_error(error: &(dyn std::error::Error + 'static)) -> (StatusCode, &'static str) {
-    use StatusCode as Status;
-    use graph::store::Error;
+    error.downcast_ref::<rayflow_core::errors::Error>().map_or(
+        (StatusCode::INTERNAL_SERVER_ERROR, "RAYFLOW_GRAPH_ERROR"),
+        runtime_error,
+    )
+}
 
-    match error.downcast_ref::<Error>() {
-        Some(Error::GraphNotFound { .. }) => (Status::NOT_FOUND, "RAYFLOW_GRAPH_NOT_FOUND"),
-        Some(Error::DraftNotFound(_)) => (Status::NOT_FOUND, "RAYFLOW_GRAPH_DRAFT_NOT_FOUND"),
-        Some(Error::InvalidDraft(_)) => (Status::BAD_REQUEST, "RAYFLOW_INVALID_GRAPH"),
-        Some(Error::Toasty(_)) => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_DATABASE_ERROR"),
-        Some(Error::MetadataMismatch { .. }) => (
-            Status::INTERNAL_SERVER_ERROR,
-            "RAYFLOW_GRAPH_METADATA_MISMATCH",
-        ),
-        Some(Error::DraftMetadataMismatch(_)) => (
-            Status::INTERNAL_SERVER_ERROR,
-            "RAYFLOW_GRAPH_DRAFT_METADATA_MISMATCH",
-        ),
-        Some(Error::VersionOverflow(_)) => (
+fn runtime_error(error: &rayflow_core::errors::Error) -> (StatusCode, &'static str) {
+    use StatusCode as Status;
+    use rayflow_core::errors::{Error, ExecutionError, GraphError, JobError};
+
+    match error {
+        Error::Graph {
+            kind: GraphError::NotFound,
+            ..
+        } => (Status::NOT_FOUND, "RAYFLOW_GRAPH_NOT_FOUND"),
+        Error::Graph {
+            kind: GraphError::NodeNotFound(_),
+            ..
+        } => (Status::NOT_FOUND, "RAYFLOW_NODE_NOT_FOUND"),
+        Error::Graph {
+            kind: GraphError::InvalidSettings { .. },
+            ..
+        } => (Status::BAD_REQUEST, "RAYFLOW_INVALID_GRAPH"),
+        Error::Graph {
+            kind: GraphError::VersionOverflow,
+            ..
+        } => (
             Status::INTERNAL_SERVER_ERROR,
             "RAYFLOW_GRAPH_VERSION_OVERFLOW",
         ),
-        None => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_GRAPH_ERROR"),
-    }
-}
-
-fn event_error(error: &event::Error) -> (StatusCode, &'static str) {
-    use StatusCode as Status;
-    use event::Error;
-
-    match error {
+        Error::Execution {
+            kind: ExecutionError::NotFound,
+            ..
+        } => (Status::NOT_FOUND, "RAYFLOW_RUN_NOT_FOUND"),
+        Error::Execution {
+            kind: ExecutionError::NodeNotFound(_),
+            ..
+        } => (Status::NOT_FOUND, "RAYFLOW_NODE_RUN_NOT_FOUND"),
+        Error::Execution {
+            kind: ExecutionError::Upgrade(..),
+            ..
+        } => (Status::BAD_REQUEST, "RAYFLOW_INVALID_UPGRADE_NODE"),
+        Error::Execution {
+            kind: ExecutionError::Unexpected { .. },
+            ..
+        } => (Status::CONFLICT, "RAYFLOW_INVALID_TRANSITION"),
+        Error::Execution {
+            kind: ExecutionError::ConcurrentUpdate(_),
+            ..
+        } => (Status::CONFLICT, "RAYFLOW_CONCURRENT_UPDATE"),
+        Error::Job {
+            kind: JobError::Conflict,
+            ..
+        } => (Status::CONFLICT, "RAYFLOW_JOB_CONFLICT"),
+        Error::Job { .. } => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_JOB_ERROR"),
+        Error::AlreadyStarted => (Status::CONFLICT, "RAYFLOW_RUN_ALREADY_STARTED"),
+        Error::Json(_) => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_GRAPH_ERROR"),
         Error::Toasty(_) => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_DATABASE_ERROR"),
-        Error::CommandNotFound(_) => (Status::NOT_FOUND, "RAYFLOW_COMMAND_NOT_FOUND"),
-        Error::TaskNotFound(_) => (Status::NOT_FOUND, "RAYFLOW_TASK_NOT_FOUND"),
-        Error::TaskEventNotFound(_) => (Status::NOT_FOUND, "RAYFLOW_TASK_EVENT_NOT_FOUND"),
-        Error::InvalidTaskEvent(_) => (Status::BAD_REQUEST, "RAYFLOW_INVALID_TASK_EVENT"),
-    }
-}
-
-fn runtime_error(error: &runtime::Error) -> (StatusCode, &'static str) {
-    use StatusCode as Status;
-    use runtime::Error;
-
-    let status = match error {
-        Error::Graph(error) => return graph_error(error.as_ref()),
-        Error::Event(error) => return event_error(error),
-        Error::NodeNotFound(_)
-        | Error::NodeRunNotFound(_)
-        | Error::RunNotFound { .. }
-        | Error::RunConfigNotFound(_) => Status::NOT_FOUND,
-        Error::InvalidUpgradeVersion { .. } | Error::InvalidUpgradeNode(_) => Status::BAD_REQUEST,
-        Error::AlreadyStarted
-        | Error::RunConfigInUse(_)
-        | Error::InvalidTransition { .. }
-        | Error::ConcurrentUpdate(_) => Status::CONFLICT,
-        Error::Toasty(_) => Status::INTERNAL_SERVER_ERROR,
-    };
-    (status, error.code())
-}
-
-fn scheduler_error(error: &scheduler::Error) -> (StatusCode, &'static str) {
-    use StatusCode as Status;
-    use scheduler::Error;
-
-    match error {
-        Error::Toasty(_) => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_DATABASE_ERROR"),
-        Error::Event(error) => event_error(error),
-        Error::Runtime(error) => runtime_error(error),
-        Error::NodeRunNotFound(_) => (Status::NOT_FOUND, "RAYFLOW_NODE_RUN_NOT_FOUND"),
-        Error::RunNotFound(_) => (Status::NOT_FOUND, "RAYFLOW_RUN_NOT_FOUND"),
-        Error::JobNotFound(_) | Error::AgentJobNotFound(_) => {
-            (Status::NOT_FOUND, "RAYFLOW_JOB_NOT_FOUND")
-        }
-        Error::JobConflict(_) => (Status::CONFLICT, "RAYFLOW_JOB_CONFLICT"),
-        Error::InvalidTimeoutGap => (
-            Status::INTERNAL_SERVER_ERROR,
-            "RAYFLOW_INVALID_JOB_TIMEOUT_GAP",
-        ),
-        Error::InvalidJobLease(_) => (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_INVALID_JOB_LEASE"),
-        Error::JobLeaseNotFound(_) => {
-            (Status::INTERNAL_SERVER_ERROR, "RAYFLOW_JOB_LEASE_NOT_FOUND")
-        }
     }
 }
 
@@ -334,7 +277,7 @@ mod tests {
 
     #[test]
     fn maps_runtime_invalid_transitions_to_conflict() {
-        let error = AppError::Backend(runtime::Error::AlreadyStarted);
+        let error = AppError::Backend(rayflow_core::errors::Error::AlreadyStarted);
         assert_eq!(error.status_code(), StatusCode::CONFLICT);
         assert_eq!(error.code(), "RAYFLOW_RUN_ALREADY_STARTED");
     }

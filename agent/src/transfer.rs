@@ -11,8 +11,9 @@ use catalog::directory::{
 };
 use catalog::path::validate_relative_path;
 use catalog::{PresignOperation, PresignedUrl};
-use graph::types::{Kind, Node};
-use scheduler::{Job, JobArtifactName};
+use rayflow_api::job::JobArtifactName;
+use rayflow_core::graph::{Kind, domain::node::Node};
+use rayflow_core::scheduler::domain::Job;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -140,7 +141,7 @@ impl JobTransfer {
         data_dir: &Path,
         node: &Node,
     ) -> Result<(), Error> {
-        let job_id = job.uuid;
+        let job_id = job.id;
         let state_dir = state_dir(data_dir, job_id);
         validate_node_paths(node)?;
         if node.inputs.is_empty() || read_marker(&state_dir, "inputs-ready").await? {
@@ -157,20 +158,13 @@ impl JobTransfer {
         }
         fs::create_dir_all(&root).await?;
         for input in &node.inputs {
-            let Some(transfer) = self
+            let name = &input.output.name;
+            let transfer = self
                 .client
-                .download_input(job_id, self.agent_id, &input.file_name)
+                .download_input(job_id, self.agent_id, name)
                 .await?
-            else {
-                if input.required {
-                    return Err(artifact(format!(
-                        "required input is unavailable: {}",
-                        input.file_name
-                    )));
-                }
-                continue;
-            };
-            let destination = root.join(&input.file_name);
+                .ok_or_else(|| artifact(format!("required input is unavailable: {name}")))?;
+            let destination = root.join(name);
             if transfer.catalog.format == DIRECTORY_FORMAT {
                 let bytes = self.manifest_bytes(&transfer).await?;
                 let manifest: DirectoryManifest = serde_json::from_slice(&bytes)
@@ -182,7 +176,7 @@ impl JobTransfer {
                     match entry.kind {
                         EntryKind::Directory => fs::create_dir_all(&path).await?,
                         EntryKind::File => {
-                            let member_filename = format!("{}/{}", input.file_name, entry.path);
+                            let member_filename = format!("{name}/{}", entry.path);
                             let member = self
                                 .client
                                 .download_input(job_id, self.agent_id, &member_filename)
@@ -222,7 +216,7 @@ impl JobTransfer {
         data_dir: &Path,
         node: &Node,
     ) -> Result<(), Error> {
-        let job_id = job.uuid;
+        let job_id = job.id;
         let state_dir = state_dir(data_dir, job_id);
         if read_marker(&state_dir, "outputs-uploaded").await? {
             return Ok(());
@@ -230,7 +224,7 @@ impl JobTransfer {
         validate_node_paths(node)?;
         let root = data_dir.join("outputs");
         for output in &node.outputs {
-            let path = safe_existing(&root, &output.file_name).await?;
+            let path = safe_existing(&root, &output.name).await?;
             if output.kind == Kind::Directory {
                 let manifest = directory_manifest(&path).await?;
                 let bytes = serde_json::to_vec(&manifest)?;
@@ -243,7 +237,7 @@ impl JobTransfer {
                         self.upload_one(
                             &state_dir,
                             job_id,
-                            &format!("{}/{}", output.file_name, entry.path),
+                            &format!("{}/{}", output.name, entry.path),
                             &file_path,
                             &format_for(&entry.path),
                         )
@@ -256,7 +250,7 @@ impl JobTransfer {
                 self.upload_one(
                     &state_dir,
                     job_id,
-                    &format!("{}/{}", output.file_name, DIRECTORY_MANIFEST),
+                    &format!("{}/{}", output.name, DIRECTORY_MANIFEST),
                     &manifest_path,
                     DIRECTORY_FORMAT,
                 )
@@ -265,9 +259,9 @@ impl JobTransfer {
                 self.upload_one(
                     &state_dir,
                     job_id,
-                    &output.file_name,
+                    &output.name,
                     &path,
-                    &format_for(&output.file_name),
+                    &format_for(&output.name),
                 )
                 .await?;
             }
@@ -893,9 +887,9 @@ fn validate_node_paths(node: &Node) -> Result<(), Error> {
     for paths in [
         node.inputs
             .iter()
-            .map(|i| i.file_name.as_str())
+            .map(|input| input.output.name.as_str())
             .collect::<Vec<_>>(),
-        node.outputs.iter().map(|o| o.file_name.as_str()).collect(),
+        node.outputs.iter().map(|o| o.name.as_str()).collect(),
     ] {
         for (i, path) in paths.iter().enumerate() {
             validate_relative_path(path).map_err(|e| artifact(e.to_string()))?;

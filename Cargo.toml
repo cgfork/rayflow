@@ -4,13 +4,13 @@ members = [
     "pilot",
     "agent",
     "examples/runlua",
-    "crates/graph",
-    "crates/event",
-    "crates/runtime",
-    "crates/scheduler",
     "crates/coordinator",
     "crates/catalog",
-    "crates/metrics", "crates/core",
+    "crates/metrics",
+    "crates/core",
+    "crates/api",
+    "crates/autopilot",
+    "crates/workflow",
 ]
 resolver = "2"
 
@@ -20,10 +20,10 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-event = {path = "crates/event"}
-graph = {path = "crates/graph"}
-runtime = {path = "crates/runtime"}
-scheduler = {path = "crates/scheduler"}
+autopilot = { path = "crates/autopilot" }
+rayflow-api = { package = "api", path = "crates/api" }
+rayflow-core = { package = "core", path = "crates/core" }
+workflow = { path = "crates/workflow" }
 coordinator = {path = "crates/coordinator", default-features = false}
 catalog = {path = "crates/catalog"}
 metrics = {path = "crates/metrics"}
@@ -43,7 +43,7 @@ cel-core = "0.5.1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 tokio = { version = "1.53", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

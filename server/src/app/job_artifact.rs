@@ -4,12 +4,16 @@ use catalog::{
     CatalogOptionalData, CatalogSystem, ObjectStorage, PresignOperation, model::Catalog,
 };
 use jiff::Timestamp;
-use scheduler::{Job, JobArtifactName, actuator::Status};
+use rayflow_api::job::JobArtifactName;
+use rayflow_core::{
+    execution::db::{NodeRun, Task},
+    scheduler::db::{Job, Status},
+};
 use toasty::{Executor, Transaction, schema::Model};
 use uuid::Uuid;
 
 use super::{App, AppError};
-use crate::api::run::{JobArtifactDownload, Transfer};
+use rayflow_api::run::{JobArtifactDownload, Transfer};
 
 const FORMAT: &str = "application/json";
 
@@ -85,7 +89,11 @@ async fn lock_assignment(
         }
         return Err(AppError::JobConflict(job_id));
     }
-    if job.status.is_terminal() && job.agent_id.is_none() {
+    if matches!(
+        job.status,
+        Status::Yielded | Status::Succeeded | Status::Failed | Status::Terminated
+    ) && job.agent_id.is_none()
+    {
         return Ok(None);
     }
     // An older server might have delivered the job without recording the
@@ -113,6 +121,23 @@ async fn find_artifact(
     )
 }
 
+pub(super) async fn verify_assignment(
+    tx: &mut Transaction<'_>,
+    job_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(), AppError> {
+    let assignment =
+        JobArtifact::filter_by_job_uuid_and_filename(job_id, JobArtifactName::Result.as_str())
+            .first()
+            .exec(tx)
+            .await?;
+    if assignment.is_some_and(|assignment| assignment.agent_id == agent_id) {
+        Ok(())
+    } else {
+        Err(AppError::JobConflict(job_id))
+    }
+}
+
 impl<S> App<S> {
     /// Signs an uploaded archive for the latest job attempt of the given node run.
     pub(crate) async fn presign_run_job_artifact(
@@ -122,8 +147,12 @@ impl<S> App<S> {
         filename: JobArtifactName,
     ) -> Result<Option<JobArtifactDownload>, AppError> {
         let mut db = self.db.clone();
-        let Some(job) = Job::filter_by_node_run_id(node_run_id)
-            .filter(Job::fields().run_id().eq(run_id))
+        let nodes = NodeRun::filter_by_uuid(node_run_id)
+            .filter(NodeRun::fields().run_id().eq(run_id))
+            .select(NodeRun::fields().id());
+        let tasks =
+            Task::filter(Task::fields().node_run_id().in_query(nodes)).select(Task::fields().id());
+        let Some(job) = Job::filter(Job::fields().task_id().in_query(tasks))
             .order_by(Job::fields().id().desc())
             .first()
             .exec(&mut db)

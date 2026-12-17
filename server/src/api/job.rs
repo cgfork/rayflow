@@ -1,5 +1,13 @@
 //! Job polling, agent reports, and task-event emission.
 
+pub use rayflow_api::job::{
+    CommitJobArtifactRequest, CommitJobArtifactResponse, CommitOutputRequest, CommitOutputResponse,
+    CreateMultipartOutputRequest, EmitTaskEventRequest, EmitTaskEventResponse, JobActionRequest,
+    ListJobsQuery, MultipartOutputContext, PollJobsRequest, PollJobsResponse,
+    PrepareJobArtifactRequest, PrepareOutputRequest, PrepareOutputResponse, PresignInputRequest,
+    SessionMultipartOutputRequest, UploadMultipartOutputRequest,
+};
+
 use crate::app::{App, AppError, Page, PageQuery};
 use axum::{
     Json, Router,
@@ -8,149 +16,20 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use catalog::{PresignedUrl, model::Catalog};
-use event::task_event::TaskEvent;
-use graph::{GraphStore, types::DAG};
-use scheduler::{AgentRef, GpuChoice, GpuDevice, GpuOffers, JobArtifactName, ResourceCapacity};
-use serde::{Deserialize, Serialize};
+use catalog::PresignedUrl;
+use rayflow_core::graph::{GraphStore, domain::dag::DAG};
 use std::time::Duration;
 use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
-/// Claim jobs within this agent's CPU, memory, and per-device GPU budgets.
-/// Existing claims reserve part of that budget. Poll once at a time per agent ID.
-#[derive(Debug, Deserialize)]
-pub struct PollJobsRequest {
-    pub agent_id: Uuid,
-    pub batch: usize,
-    pub resources: ResourceCapacity,
-    #[serde(default)]
-    pub gpu_devices: Vec<GpuDevice>,
-    #[serde(default)]
-    pub gpu_choices: Vec<GpuChoice>,
-    #[serde(default)]
-    pub active_jobs: Vec<Uuid>,
-    /// Idle wait in milliseconds; defaults to a random half-to-full configured timeout.
-    #[serde(default)]
-    pub wait_ms: Option<u64>,
-}
-
-impl PollJobsRequest {
-    fn wait(&self, timeout: Duration) -> Duration {
-        self.wait_ms.map(Duration::from_millis).unwrap_or_else(|| {
-            let nanos = fastrand::u128(timeout.as_nanos().div_ceil(2)..timeout.as_nanos());
-            Duration::new(
-                (nanos / 1_000_000_000) as u64,
-                (nanos % 1_000_000_000) as u32,
-            )
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct JobActionRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PrepareJobArtifactRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    #[serde(default)]
-    pub filename: JobArtifactName,
-    pub size: u64,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CommitJobArtifactRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    #[serde(default)]
-    pub filename: JobArtifactName,
-    pub catalog_uuid: Uuid,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CommitJobArtifactResponse {
-    pub catalog_uuid: Uuid,
-    pub catalog: Catalog,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PrepareOutputRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    pub filename: String,
-    pub size: Option<u64>,
-    pub format: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PrepareOutputResponse {
-    pub catalog_uuid: Uuid,
-    #[serde(flatten)]
-    pub transfer: crate::api::run::Transfer,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CommitOutputRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    pub filename: String,
-    pub catalog_uuid: Uuid,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CommitOutputResponse {
-    pub file_uuid: Uuid,
-    pub catalog: Catalog,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PresignInputRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    pub filename: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateMultipartOutputRequest {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    pub filename: String,
-    pub size: Option<u64>,
-    pub format: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct MultipartOutputContext {
-    pub job_id: Uuid,
-    pub agent_id: Uuid,
-    pub filename: String,
-    pub catalog_uuid: Uuid,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct UploadMultipartOutputRequest {
-    #[serde(flatten)]
-    pub context: MultipartOutputContext,
-    pub upload_id: String,
-    pub part_number: u32,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SessionMultipartOutputRequest {
-    #[serde(flatten)]
-    pub context: MultipartOutputContext,
-    pub upload_id: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PollJobsResponse {
-    pub jobs: Vec<scheduler::Job>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_offers: Option<GpuOffers>,
+fn poll_wait(wait_ms: Option<u64>, timeout: Duration) -> Duration {
+    wait_ms.map(Duration::from_millis).unwrap_or_else(|| {
+        let nanos = fastrand::u128(timeout.as_nanos().div_ceil(2)..timeout.as_nanos());
+        Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        )
+    })
 }
 
 pub(super) fn routes<S>() -> Router<App<S>>
@@ -378,18 +257,11 @@ where
     .map(Json)
 }
 
-#[derive(Debug, Deserialize)]
-pub struct ListJobsQuery {
-    pub status: Option<scheduler::actuator::Status>,
-    pub agent_id: Option<Uuid>,
-    pub run_id: Option<Uuid>,
-}
-
 async fn list_jobs<S>(
     State(app): State<App<S>>,
     Query(page): Query<PageQuery>,
     Query(query): Query<ListJobsQuery>,
-) -> Result<Json<Page<scheduler::Job>>, AppError> {
+) -> Result<Json<Page<crate::app::JobView>>, AppError> {
     app.list_jobs(page, query.status, query.agent_id, query.run_id)
         .await
         .map(Json)
@@ -451,23 +323,20 @@ async fn poll<S>(
             app.config.poll_timeout.as_millis()
         )));
     }
-    let deadline = Instant::now() + request.wait(app.config.poll_timeout);
-    let has_gpu_choices = !request.gpu_choices.is_empty();
-    let agent = AgentRef::new(request.agent_id, request.resources, request.active_jobs)
-        .with_gpu_devices(request.gpu_devices)
-        .and_then(|agent| agent.with_gpu_choices(request.gpu_choices, request.batch))
-        .map_err(|error| AppError::InvalidRequest(error.into()))?;
+    let deadline = Instant::now() + poll_wait(request.wait_ms, app.config.poll_timeout);
     loop {
-        let mut polling = agent.clone();
-        let jobs = app.poll(&mut polling, request.batch).await?;
-        let response = PollJobsResponse {
-            jobs,
-            gpu_offers: polling.take_gpu_offers(),
-        };
+        let jobs = app
+            .poll(
+                request.agent_id,
+                request.resources,
+                &request.gpu_devices,
+                &request.active_jobs,
+                request.batch,
+            )
+            .await?;
+        let response = PollJobsResponse { jobs };
         if !response.jobs.is_empty()
-            || response.gpu_offers.is_some()
-            || has_gpu_choices
-            || !agent.active_jobs().is_empty()
+            || !request.active_jobs.is_empty()
             || Instant::now() >= deadline
         {
             return Ok(Json(response));
@@ -479,32 +348,13 @@ async fn poll<S>(
     }
 }
 
-/// Request body for `POST /task_events`.
-#[derive(Debug, Deserialize)]
-pub struct EmitTaskEventRequest {
-    /// Task whose run produced the event.
-    pub task_id: Uuid,
-    /// Event to record.
-    pub event: TaskEvent,
-}
-
-/// Response returned by `POST /task_events`.
-#[derive(Debug, Serialize)]
-pub struct EmitTaskEventResponse {
-    /// Identifier of the emitted task event.
-    pub id: Uuid,
-}
-
 /// Emits a task event for an existing task.
 async fn emit_task_event<S>(
     State(state): State<App<S>>,
     Json(request): Json<EmitTaskEventRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let entry = state
+    let id = state
         .emit_task_event(request.task_id, request.event)
         .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(EmitTaskEventResponse { id: entry.id }),
-    ))
+    Ok((StatusCode::ACCEPTED, Json(EmitTaskEventResponse { id })))
 }

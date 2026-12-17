@@ -8,34 +8,13 @@ mod operation;
 mod run;
 mod user;
 
-pub use agent::{AgentInstance, AgentView};
-pub use error::{AppError, ErrorBody};
-pub use run::RunView;
+pub use agent::AgentInstance;
+pub use error::AppError;
+pub use rayflow_api::{ErrorBody, Page, PageQuery, agent::AgentView, job::JobView, run::RunView};
 
 use std::sync::Arc;
 
-use ::graph::PageRequest;
-use serde::Deserialize;
 use tokio::sync::watch;
-
-#[derive(Debug, Default, Deserialize)]
-pub struct PageQuery {
-    pub before: Option<u64>,
-    pub limit: Option<usize>,
-}
-
-impl PageQuery {
-    pub(crate) fn limit(&self) -> Result<usize, AppError> {
-        Ok(self.request()?.limit())
-    }
-
-    pub(crate) fn request(&self) -> Result<PageRequest, AppError> {
-        PageRequest::new(self.before, self.limit.unwrap_or(50))
-            .map_err(|error| AppError::InvalidRequest(error.to_string()))
-    }
-}
-
-pub use ::graph::Page;
 
 /// The consumed command offset, shared between the app and its waiters.
 #[derive(Clone)]

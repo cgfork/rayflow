@@ -1,4 +1,4 @@
-export interface Input { file_name: string; source: string; required: boolean; format: string | null }
+export interface Input { file_name: string; source: string }
 export interface Output { file_name: string; kind: 'File' | 'Directory' }
 interface NodeResource { cpu_cores: number; memory_bytes: number; gpu_memory_bytes?: number | null }
 export interface NodeSettings {
