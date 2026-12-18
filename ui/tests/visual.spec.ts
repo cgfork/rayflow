@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { mockRpc } from './rpc';
 import { encodeRunView } from './graphFixtures';
 import { toDag } from '../src/graphApi';
 import type { Agent, Graph, GraphNode, Job, NodeStatus, Run, RunView } from '../src/types';
@@ -59,33 +60,36 @@ const agent: Agent = {
 };
 const job: Job = {
   id: 1, uuid: 'a4000001-0000-4000-8000-000000000000', task_id: 'a4000002-0000-4000-8000-000000000000',
-  run_id: run.uuid, node_run_id: 2, agent_id: agent.uuid, status: 'Polled',
+  run_id: run.uuid, node_run_id: runView.node_runs[1][0].uuid, agent_id: agent.uuid, status: 'Polled',
   required_cpu_cores: 2, required_memory_bytes: 536870912, created_at: timestamp, updated_at: timestamp,
   polled_at: timestamp, expired_at: '2026-11-18T08:15:00Z',
 };
 
 async function mockWorkspace(page: Page) {
-  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
-  await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
+  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { code: 'unimplemented', message: 'Unexpected API request' } }));
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route(`**${api}/health`, (route) => route.fulfill({ body: 'ok' }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [inventory, catalog, credits].map(toDag), next_cursor: null } }));
-  await page.route(`**${api}/graphs/${inventory.id}/draft`, (route) => route.fulfill({ json: toDag(inventory) }));
-  await page.route(/\/api\/v1\/graphs\?limit=(50|200)$/, (route) => route.fulfill({ json: { items: versions.map(toDag), next_cursor: null } }));
-  await page.route(`**${api}/graphs/${inventory.id}`, (route) => route.fulfill({ json: toDag(published) }));
-  await page.route(`**${api}/runs?graph_id=${inventory.id}&limit=50`, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
-  await page.route(`**${api}/runs/${run.uuid}`, (route) => route.fulfill({ json: encodeRunView(runView) }));
-  await page.route(`**${api}/jobs?run_id=${run.uuid}&limit=50`, (route) => route.fulfill({ json: { items: [job], next_cursor: null } }));
-  await page.route(`**${api}/agents?limit=50`, (route) => route.fulfill({ json: { items: [agent, { ...agent, id: 2, uuid: 'a3000002-0000-4000-8000-000000000000', online: false, active_jobs: 0 }], next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [inventory, catalog, credits].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: inventory.id }, (route) => route.fulfill({ json: toDag(inventory) }));
+  for (const limit of [50, 200]) {
+    await mockRpc(page, 'GraphService/ListGraphs', { limit, graph_id: undefined, before: undefined },
+      (route) => route.fulfill({ json: { items: versions.map(toDag), next_cursor: null } }));
+  }
+  await mockRpc(page, 'GraphService/ReadGraph', { graph_id: inventory.id, version: undefined }, (route) => route.fulfill({ json: toDag(published) }));
+  await mockRpc(page, 'RunService/ListRuns', { graph_id: inventory.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
+  await mockRpc(page, 'RunService/InspectRun', { run_id: run.uuid }, (route) => route.fulfill({ json: encodeRunView(runView) }));
+  await mockRpc(page, 'JobService/ListJobs', { run_id: run.uuid, limit: 50, status: undefined }, (route) => route.fulfill({ json: { items: [job], next_cursor: null } }));
+  await mockRpc(page, 'AgentService/ListAgents', { limit: 50, before: undefined, online: undefined }, (route) => route.fulfill({ json: { items: [agent, { ...agent, id: 2, uuid: 'a3000002-0000-4000-8000-000000000000', online: false, active_jobs: 0 }], next_cursor: null } }));
 }
 
 async function mockSignIn(page: Page) {
   await mockWorkspace(page);
-  await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: {
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: {
     enabled: true, company_name: 'Rayflow', providers: [
       { id: 'local', label: 'Local account', kind: 'password' }, { id: 'oidc', label: 'Company SSO', kind: 'redirect' },
     ],
   } }));
-  await page.route(`**${api}/auth/me`, (route) => route.fulfill({ status: 401, json: { error: 'Sign in required' } }));
+  await mockRpc(page, 'AuthService/GetSession', {}, (route) => route.fulfill({ status: 401, json: { code: 'unauthenticated', message: 'Sign in required' } }));
 }
 
 test('Schedule and Agents update on manual refresh and health is checked once', async ({ page }) => {
@@ -97,11 +101,11 @@ test('Schedule and Agents update on manual refresh and health is checked once', 
     requests.health += 1;
     return route.fulfill({ body: 'ok' });
   });
-  await page.route((url) => url.pathname === `${api}/jobs` && url.searchParams.get('limit') === '50', (route) => {
+  await mockRpc(page, 'JobService/ListJobs', { limit: 50 }, (route) => {
     requests.jobs += 1;
     return route.fulfill({ json: { items: [{ ...job, status: jobStatus }], next_cursor: null } });
   });
-  await page.route(`**${api}/agents?limit=50`, (route) => {
+  await mockRpc(page, 'AgentService/ListAgents', { limit: 50, before: undefined, online: undefined }, (route) => {
     requests.agents += 1;
     return route.fulfill({ json: { items: [{ ...agent, online: agentOnline }], next_cursor: null } });
   });
@@ -279,10 +283,10 @@ for (const theme of themes) {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
     let shouldFail = true;
-    await page.route(`**${api}/graph_drafts?limit=50`, async (route) => {
+    await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: undefined }, async (route) => {
       if (shouldFail) {
         await pending;
-        await route.fulfill({ status: 500, json: { error: 'Unable to load workflows' } });
+        await route.fulfill({ status: 500, json: { code: 'internal', message: 'Unable to load workflows' } });
       } else {
         await route.fulfill({ json: { items: [], next_cursor: null } });
       }

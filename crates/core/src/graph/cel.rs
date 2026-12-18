@@ -1,6 +1,7 @@
 use std::{collections::HashMap, sync::LazyLock};
 
 use cel_core::{
+    Ast,
     CelType::{self},
     CompileError, Env, MapActivation, Program, Value,
 };
@@ -12,6 +13,10 @@ static ENV: LazyLock<Env> = LazyLock::new(|| {
     )
 });
 
+pub(super) fn compile_annotation(expression: &str) -> Result<Ast, CompileError> {
+    ENV.compile(expression)
+}
+
 pub struct Expr(Program, Option<CelType>);
 
 impl Expr {
@@ -21,7 +26,7 @@ impl Expr {
             return Ok(None);
         }
 
-        let ast = ENV.compile(expr)?;
+        let ast = compile_annotation(expr)?;
         Ok(Some(Self(ENV.program(&ast)?, ast.result_type().cloned())))
     }
 

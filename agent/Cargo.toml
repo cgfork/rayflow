@@ -9,9 +9,11 @@ rayflow-api = { workspace = true }
 rayflow-core = { workspace = true }
 workflow = { workspace = true }
 catalog = { workspace = true }
+connectrpc = { workspace = true }
 bollard = { workspace = true }
 config = { workspace = true }
 futures-util = { workspace = true }
+http-body-util = "0.1"
 reqwest = { workspace = true, features = ["stream"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tokio = { workspace = true, features = ["fs", "io-util", "rt-multi-thread", "macros", "signal", "time", "sync"] }
@@ -27,5 +29,7 @@ sysinfo = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
+prost = { workspace = true }
+prost-reflect = "0.16"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt"] }

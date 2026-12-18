@@ -1,51 +1,31 @@
+use connectrpc::{Encodable, RequestContext, ServiceRequest, ServiceResult};
 use jiff::Timestamp;
-use rayflow_api::agent::{AgentView, GpuDevice, ResourceCapacity};
+use rayflow_api::connect::v1;
 use rayflow_core::{
-    scheduler::{db::Instance, domain::Agent},
+    pagination::Page,
+    scheduler::{
+        db::{GpuDevice, Instance},
+        domain::Agent,
+    },
     toastyext::{SelectForUpdateExt, util::table_name},
 };
 use toasty::Transaction;
 use uuid::Uuid;
-use workflow::validate_gpu_devices;
+use workflow::{ResourceCapacity, validate_gpu_devices};
 
-use super::{App, AppError, Page, PageQuery};
+use super::connect::{page, reply};
+use super::{App, AppError};
 
 pub type AgentInstance = Instance;
 
-impl<S> App<S> {
-    pub async fn list_agents(
-        &self,
-        page: PageQuery,
-        online: Option<bool>,
-    ) -> Result<Page<AgentView>, AppError> {
-        let limit = page.limit()?;
-        let now = Timestamp::now();
-        let mut select = Instance::all();
-        if let Some(before) = page.before {
-            select = select.filter(Instance::fields().id().lt(before));
-        }
-        if let Some(online) = online {
-            select = select.filter(if online {
-                Instance::fields().online_until().gt(now)
-            } else {
-                Instance::fields().online_until().le(now)
-            });
-        }
-        let rows = select
-            .order_by(Instance::fields().id().desc())
-            .limit(limit + 1)
-            .exec(&mut self.db.clone())
-            .await?;
-        let items = rows
-            .into_iter()
-            .map(|agent| AgentView {
-                online: agent.online_until > now,
-                agent,
-            })
-            .collect();
-        Ok(Page::new(items, limit, |row| row.agent.id))
-    }
+#[derive(Debug, serde::Serialize)]
+pub struct AgentView {
+    #[serde(flatten)]
+    pub agent: Instance,
+    pub online: bool,
+}
 
+impl<S> App<S> {
     pub(super) async fn observe_agent(
         &self,
         tx: &mut Transaction<'_>,
@@ -99,5 +79,40 @@ impl<S> App<S> {
             first_seen_at: row.first_seen_at,
             last_seen_at: now,
         })
+    }
+}
+
+impl<S: Send + Sync + 'static> v1::AgentService for App<S> {
+    async fn list_agents<'a>(
+        &'a self,
+        _context: RequestContext,
+        request: ServiceRequest<'_, v1::ListAgentsRequest>,
+    ) -> ServiceResult<impl Encodable<v1::ListAgentsResponse> + Send + use<'a, S>> {
+        let page = page(request.before, request.limit)?;
+        let limit = page.limit();
+        let now = Timestamp::now();
+        let fields = Instance::fields();
+        let mut select = Instance::all();
+        if let Some(before) = page.before() {
+            select = select.filter(fields.id().lt(before));
+        }
+        if let Some(online) = request.online {
+            select = select.filter(if online {
+                fields.online_until().gt(now)
+            } else {
+                fields.online_until().le(now)
+            });
+        }
+        let rows = select
+            .order_by(fields.id().desc())
+            .limit(limit + 1)
+            .exec(&mut self.db.clone())
+            .await
+            .map_err(AppError::from)?;
+        let agents = Page::new(rows, limit, |agent| agent.id).map(|agent| AgentView {
+            online: agent.online_until > now,
+            agent,
+        });
+        reply::<v1::ListAgentsResponse>(&agents)
     }
 }

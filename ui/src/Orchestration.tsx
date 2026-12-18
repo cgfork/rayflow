@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowLeft, Box, CalendarClock, CalendarPlus, Check, Code2, Copy, Download, GitBranch, GitCompare, LayoutGrid, Link2, Pencil, Plus, Rocket, Save, Star, Trash2, UserPen, UserPlus, Workflow, X } from 'lucide-react';
-import { dateTime, send, usePaged } from './api';
+import { dateTime, rpcKey, send, usePaged } from './api';
 import { fromDag, readGraph, readGraphPage, toDag, type Dag } from './graphApi';
 import { NodeAssets } from './Assets';
 import { useAuditActorName } from './audit';
@@ -50,8 +50,8 @@ export default function Orchestration({ actor, user, notify, dirtyChanged, openR
   const [name, setName] = useState('');
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
-  const path = tab === 'drafts' ? '/graph_drafts' : versions ? `/graphs?graph_id=${encodeURIComponent(versions.id)}` : '/graphs';
-  const result = usePaged(path, readGraphPage);
+  const result = usePaged(tab === 'drafts' ? 'GraphService/ListDrafts' : 'GraphService/ListGraphs',
+    tab === 'drafts' ? {} : { graph_id: versions?.id }, readGraphPage);
   const auditActorName = useAuditActorName(result.data?.items, user);
   const query = search.trim().toLowerCase();
   const filterFavorites = tab === 'drafts' && favoritesOnly;
@@ -108,7 +108,9 @@ export default function Orchestration({ actor, user, notify, dirtyChanged, openR
     setOpening(true); setError(undefined);
     const published = tab === 'published';
     try {
-      const graph = await readGraph(published ? `/graphs/${row.id}?version=${row.version}` : `/graphs/${row.id}/draft`);
+      const graph = await readGraph(published
+        ? rpcKey('GraphService/ReadGraph', { graph_id: row.id, version: row.version })
+        : rpcKey('GraphService/ReadGraphDraft', { graph_id: row.id }));
       setEditor({ graph, isNew: published });
     } catch (failure) { setError((failure as Error).message); }
     finally { setOpening(false); }
@@ -274,11 +276,11 @@ function Editor({ initial, isNew, actor, notify, dirtyChanged, close }: { initia
   async function save(publish = false) {
     setBusy(true); setError(undefined);
     try {
-      const savedGraph = fromDag(await send<Dag>(`/graphs/${graph.id}/draft`, { graph: toDag(graph), actor }, 'PUT'));
+      const savedGraph = fromDag(await send<Dag>('GraphService/WriteGraphDraft', { graph_id: graph.id, graph: toDag(graph), actor }));
       setGraph(savedGraph);
       setSaved(JSON.stringify(savedGraph));
       if (publish) {
-        const published = await send<Dag>(`/graphs/${graph.id}/publish`, { actor });
+        const published = await send<Dag>('GraphService/PublishGraphDraft', { graph_id: graph.id, actor });
         notify(`Published ${graph.name} · v${published.version}.`);
         setPublishing(false);
       } else notify('Draft saved.');

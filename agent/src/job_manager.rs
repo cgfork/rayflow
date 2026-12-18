@@ -12,7 +12,6 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
-use rayflow_api::job::JobArtifactName;
 use rayflow_core::graph::{GraphStore, domain::dag::DAG};
 use rayflow_core::scheduler::domain::Job;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -22,6 +21,7 @@ use tokio::{
     time::{self, Instant, MissedTickBehavior},
 };
 use uuid::Uuid;
+use workflow::JobArtifactName;
 
 use crate::{
     client::Client,
@@ -321,7 +321,7 @@ where
             .await;
             match prepared {
                 Ok(()) => break,
-                Err(Error::Http(error)) if retryable_input(&error) => {
+                Err(error) if retryable_input(&error) => {
                     tracing::warn!(%job_id, %error, "artifact download failed, retrying");
                     time::sleep(self.settings().poll_interval).await;
                 }
@@ -829,11 +829,18 @@ fn lease_expired(job: &Job) -> bool {
         .is_some_and(|expires| expires <= Timestamp::now())
 }
 
-fn retryable_input(error: &reqwest::Error) -> bool {
-    error.is_timeout()
-        || error.is_connect()
-        || error.is_body()
-        || error.status().is_some_and(|status| {
-            status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-        })
+fn retryable_input(error: &Error) -> bool {
+    let retryable_status = |status: reqwest::StatusCode| {
+        status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    };
+    match error {
+        Error::Connect(error) => retryable_status(error.http_status()),
+        Error::Http(error) => {
+            error.is_timeout()
+                || error.is_connect()
+                || error.is_body()
+                || error.status().is_some_and(retryable_status)
+        }
+        _ => false,
+    }
 }

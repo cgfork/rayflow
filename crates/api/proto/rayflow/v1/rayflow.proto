@@ -1,0 +1,1411 @@
+syntax = "proto3";
+
+package rayflow.v1;
+
+// Rayflow's unary ConnectRPC contract. Identifiers are UUID strings unless
+// documented otherwise. Times are RFC 3339 strings and uint64 fields use
+// decimal strings in ProtoJSON. Send requests under /api/v1/rayflow.v1.<Service>.
+// Connect errors use the standard status code and Rayflow-Error-Code carries
+// the application error identifier when one is available.
+
+// Manages published workflow versions and their editable drafts.
+service GraphService {
+  // Lists published workflow versions, optionally filtered by graph UUID.
+  rpc ListGraphs(ListGraphsRequest) returns (ListGraphsResponse);
+  // Lists editable workflow drafts.
+  rpc ListDrafts(ListDraftsRequest) returns (ListDraftsResponse);
+  // Loads the editable draft for a workflow.
+  rpc ReadGraphDraft(ReadGraphDraftRequest) returns (ReadGraphDraftResponse);
+  // Creates or replaces the editable draft without publishing it.
+  rpc WriteGraphDraft(WriteGraphDraftRequest) returns (WriteGraphDraftResponse);
+  // Validates the draft and stores it as the next immutable version.
+  rpc PublishGraphDraft(PublishGraphDraftRequest) returns (PublishGraphDraftResponse);
+  // Loads an exact published version or the latest published version.
+  rpc ReadGraph(ReadGraphRequest) returns (ReadGraphResponse);
+  // Lists the nodes eligible as restart points when an execution is upgraded.
+  rpc SharedGraphNodes(SharedGraphNodesRequest) returns (SharedGraphNodesResponse);
+  // Compares two exact published graph versions, optionally across workflows.
+  rpc CompareGraphs(CompareGraphsRequest) returns (CompareGraphsResponse);
+}
+
+// Reads execution state, submits workflow commands, and grants run artifact downloads.
+service RunService {
+  // Lists execution runs, optionally filtered by workflow.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  // Loads the run, pinned graph, and effective node states at a selected revision.
+  rpc InspectRun(InspectRunRequest) returns (InspectRunResponse);
+  // Signs a result or usage archive from the latest job for the specified node run.
+  rpc PresignJobArtifact(PresignJobArtifactRequest) returns (PresignJobArtifactResponse);
+  // Queues a start command for a dataset and workflow.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+  // Queues a rerun from the specified node using the currently pinned graph version.
+  rpc RerunRun(RerunRunRequest) returns (RerunRunResponse);
+  // Queues an upgrade to a newer published version and reruns from a shared node.
+  rpc UpgradeRun(UpgradeRunRequest) returns (UpgradeRunResponse);
+  // Queues a resume of a pending node.
+  rpc ResumeRun(ResumeRunRequest) returns (ResumeRunResponse);
+  // Returns the current effective node states for the dataset and workflow.
+  rpc GetGraphState(GetGraphStateRequest) returns (GetGraphStateResponse);
+  // Signs a declared input or output in the chosen execution revision.
+  rpc DownloadRunFile(DownloadRunFileRequest) returns (DownloadRunFileResponse);
+}
+
+// Provides job acquisition, outcome reporting, and claim-scoped transfer signing.
+service JobService {
+  // Lists job records, optionally filtered by status, owning agent, or run.
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+  // Records an event against an existing task. This is a session-authorized management operation.
+  rpc EmitTaskEvent(EmitTaskEventRequest) returns (EmitTaskEventResponse);
+  // Registers or refreshes the agent and acquires jobs within its advertised capacity.
+  rpc PollJobs(PollJobsRequest) returns (PollJobsResponse);
+  // Cancels a job held by the stated agent.
+  rpc CancelJob(CancelJobRequest) returns (CancelJobResponse);
+  // Ends the claim and returns the node to Pending so it can be resumed.
+  rpc YieldJob(YieldJobRequest) returns (YieldJobResponse);
+  // Reports a successful execution of the claimed job.
+  rpc SucceedJob(SucceedJobRequest) returns (SucceedJobResponse);
+  // Reports a failed execution of the claimed job.
+  rpc FailJob(FailJobRequest) returns (FailJobResponse);
+  // Reports that the job was terminated.
+  rpc TerminateJob(TerminateJobRequest) returns (TerminateJobResponse);
+  // Creates or reuses an upload catalog for an agent-owned result or usage archive.
+  rpc PrepareJobArtifact(PrepareJobArtifactRequest) returns (PrepareJobArtifactResponse);
+  // Acknowledges an uploaded result or usage archive.
+  rpc CommitJobArtifact(CommitJobArtifactRequest) returns (CommitJobArtifactResponse);
+  // Prepares a claimed job's declared output for a direct storage upload.
+  rpc PrepareOutput(PrepareOutputRequest) returns (PrepareOutputResponse);
+  // Acknowledges a declared output upload and publishes the file owned by this node run.
+  rpc CommitOutput(CommitOutputRequest) returns (CommitOutputResponse);
+  // Signs creation of a multipart upload for a declared job output.
+  rpc CreateMultipartOutput(CreateMultipartOutputRequest) returns (CreateMultipartOutputResponse);
+  // Signs one part of an existing multipart job output upload.
+  rpc UploadMultipartOutput(UploadMultipartOutputRequest) returns (UploadMultipartOutputResponse);
+  // Signs completion of a multipart job output upload.
+  rpc CompleteMultipartOutput(CompleteMultipartOutputRequest) returns (CompleteMultipartOutputResponse);
+  // Signs aborting an unfinished multipart job output upload.
+  rpc AbortMultipartOutput(AbortMultipartOutputRequest) returns (AbortMultipartOutputResponse);
+  // Signs a download when the claimed job declares the requested upstream input.
+  rpc PresignInput(PresignInputRequest) returns (PresignInputResponse);
+}
+
+// Reads execution agent inventory and availability.
+service AgentService {
+  // Lists execution agents and their last advertised inventory.
+  rpc ListAgents(ListAgentsRequest) returns (ListAgentsResponse);
+}
+
+// Publishes immutable workflow assets and grants asset transfers.
+service AssetService {
+  // Lists published versions in the asset library.
+  rpc ListAssets(ListAssetsRequest) returns (ListAssetsResponse);
+  // Reserves an asset version and returns its upload grant or existing published metadata.
+  rpc PrepareAsset(PrepareAssetRequest) returns (PrepareAssetResponse);
+  // Loads metadata for one exact published asset version.
+  rpc ReadAsset(ReadAssetRequest) returns (ReadAssetResponse);
+  // Verifies the staged upload and publishes the reserved version.
+  rpc CommitAsset(CommitAssetRequest) returns (CommitAssetResponse);
+  // Signs a direct download for a published asset version.
+  rpc DownloadAsset(DownloadAssetRequest) returns (DownloadAssetResponse);
+  // Discards a pending asset reservation owned by the current user.
+  rpc CancelAsset(CancelAssetRequest) returns (CancelAssetResponse);
+  // Verifies and publishes an existing object as a new asset version.
+  rpc ImportAsset(ImportAssetRequest) returns (ImportAssetResponse);
+  // Signs a pinned asset for an agent holding a claim on the job that declares it.
+  rpc PresignJobAsset(PresignJobAssetRequest) returns (PresignJobAssetResponse);
+}
+
+// Resolves user identities displayed in audit records.
+service UserService {
+  // Resolves audit user IDs to display names.
+  rpc ResolveUsers(ResolveUsersRequest) returns (ResolveUsersResponse);
+}
+
+// Exposes sign-in providers and manages password-based sessions. Browser SSO
+// redirects use the server's OIDC HTTP endpoints.
+service AuthService {
+  // Returns authentication status and sign-in options without requiring a session.
+  rpc GetProviders(GetProvidersRequest) returns (GetProvidersResponse);
+  // Loads the user identified by the current session cookie.
+  rpc GetSession(GetSessionRequest) returns (GetSessionResponse);
+  // Authenticates password credentials and sets a session cookie.
+  rpc Login(LoginRequest) returns (LoginResponse);
+  // Revokes the current session and clears its cookie.
+  rpc Logout(LogoutRequest) returns (LogoutResponse);
+}
+
+// An ordered array inside an arbitrary configuration value.
+message JsonArray {
+  repeated JsonValue items = 1;
+}
+
+// A JSON object inside an arbitrary configuration value.
+message JsonObject {
+  map<string, JsonValue> fields = 1;
+}
+
+// A dynamically typed JSON value used only for extension data. Integral values
+// retain their full 64-bit precision and decimal values use binary64.
+message JsonValue {
+  oneof kind {
+    // Set to true to encode an explicit JSON null.
+    bool null_value = 1;
+    bool bool_value = 2;
+    string string_value = 3;
+    // An integer in the signed 64-bit range.
+    sint64 signed_integer = 4;
+    // A nonnegative integer in the unsigned 64-bit range.
+    uint64 unsigned_integer = 5;
+    // A finite floating-point number.
+    double number = 6;
+    JsonArray array = 7;
+    JsonObject object = 8;
+  }
+}
+
+// A version of a workflow graph or an editable draft. Edges point from
+// predecessors to successors. Publishing validates the graph and its node settings.
+message Dag {
+  // Stable graph UUID, shared by all published versions and by the draft.
+  string id = 1;
+  // Human-readable name of the workflow.
+  string name = 2;
+  // Published version. In a draft, this value does not select the next published version.
+  uint64 version = 3;
+  // RFC 3339 update time returned by the server.
+  optional string updated_at = 4;
+  // Audit identity of the last editor.
+  optional string updated_by = 5;
+  // RFC 3339 creation time returned by the server.
+  optional string created_at = 6;
+  // Audit identity that created the record.
+  optional string created_by = 7;
+  // Workflow nodes in declaration order.
+  repeated GraphNode nodes = 8;
+  // Directed dependencies represented by source and destination node UUIDs.
+  repeated Edge edges = 9;
+}
+
+// A directed dependency between two nodes in the same graph.
+message Edge {
+  // UUID of the predecessor node.
+  string from = 1;
+  // UUID of the successor node.
+  string to = 2;
+}
+
+// Workflow node declaration with executor settings, artifact bindings, and pinned assets.
+message GraphNode {
+  // UUID unique within the graph.
+  string id = 1;
+  // Display name, unique in a publishable graph.
+  string name = 2;
+  // Executor type used to interpret settings.
+  string node_type = 3;
+  // Base execution configuration and optional named overrides.
+  NodeSettings settings = 4;
+  // Outputs consumed from upstream nodes.
+  repeated NodeInput inputs = 5;
+  // Artifacts that this node may produce.
+  repeated NodeOutput outputs = 6;
+  // Pinned assets mounted in the node's asset directory.
+  repeated NodeAsset assets = 7;
+}
+
+// A binding to an upstream node's declared output.
+message NodeInput {
+  // UUID of the upstream producer.
+  string node_id = 1;
+  // Output declaration, including its path and artifact kind.
+  NodeOutput output = 2;
+}
+
+// An artifact declaration within a graph node.
+message NodeOutput {
+  // Relative artifact path within the node's output directory.
+  string name = 1;
+  // Artifact kind, either File or Directory.
+  string kind = 2;
+}
+
+// A pinned asset version mounted for execution.
+message NodeAsset {
+  // Relative path where the node expects the asset.
+  string asset_name = 1;
+  // UUID of the asset version.
+  string asset_id = 2;
+}
+
+// Execution configuration with named overrides selected by run annotations.
+message NodeSettings {
+  // Base executor-specific configuration. Publication validates the effective settings.
+  JsonValue config = 1;
+  // Named override values applied to the base configuration when their annotation conditions match.
+  map<string, JsonValue> overrides = 2;
+}
+
+// A changed graph field. Structural changes include node and edge changes.
+message GraphChange {
+  // Field identifier such as name, version, updated_at, or structure.
+  string field = 1;
+  // Before/after values or the structural change details for this field.
+  JsonValue change = 2;
+}
+
+// A stored execution of a workflow for a data UUID.
+message Run {
+  // Internal monotonically increasing row ID used for pagination.
+  uint64 id = 1;
+  // Stable UUID of the run.
+  string uuid = 2;
+  // UUID of the dataset to process.
+  string data_id = 3;
+  // UUID of the workflow graph.
+  string graph_id = 4;
+  // Published graph version currently pinned to the run.
+  uint64 version = 5;
+  // Current execution revision.
+  uint64 revision = 6;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 7;
+  // RFC 3339 timestamp when the record was last updated.
+  string updated_at = 8;
+}
+
+// The persisted execution state of one graph node in one revision.
+message NodeRun {
+  // Internal row ID.
+  uint64 id = 1;
+  // Stable UUID of this node run.
+  string uuid = 2;
+  // UUID of the run.
+  string run_id = 3;
+  // UUID of the dataset to process.
+  string data_id = 4;
+  // UUID of the workflow graph.
+  string graph_id = 5;
+  // Published graph version used when this node run was created.
+  uint64 version = 6;
+  // UUID of the node within its graph.
+  string node_id = 7;
+  // Revision in which this node run was created.
+  uint64 revision = 8;
+  // One of Ready, Running, Pending, Succeeded, Failed, or Terminated.
+  string status = 9;
+  // Zero for an effective record; nonzero for discarded execution history.
+  uint32 ineffective = 10;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 11;
+  // RFC 3339 timestamp when the record was last updated.
+  string updated_at = 12;
+}
+
+// Pairs a node's execution state with its definition in the pinned graph.
+message RunNode {
+  NodeRun node_run = 1;
+  GraphNode node = 2;
+}
+
+// The snapshot of annotation key/value pairs attached when a run starts.
+// An empty snapshot is distinct from an omitted snapshot.
+message Annotations {
+  // Annotation keys and string values supplied by the caller.
+  map<string, string> values = 1;
+}
+
+// Total execution capacity advertised by the agent, including active reservations.
+message ResourceCapacity {
+  // Host CPU capacity in whole cores.
+  uint32 cpu_cores = 1;
+  // Host memory capacity in bytes.
+  uint64 memory_bytes = 2;
+}
+
+// A GPU device exposed to jobs through the Container Device Interface (CDI).
+message GpuDevice {
+  // Qualified CDI device name.
+  string cdi_device = 1;
+  // Total memory available on this device, in bytes.
+  uint64 memory_bytes = 2;
+}
+
+// Stored inventory and availability of an execution agent.
+message AgentView {
+  // Internal monotonically increasing row ID used for pagination.
+  uint64 id = 1;
+  // Stable UUID supplied by the agent.
+  string uuid = 2;
+  // Advertised whole CPU cores.
+  uint32 cpu_cores = 3;
+  // Advertised host memory in bytes.
+  uint64 memory_bytes = 4;
+  // Sum of the advertised GPU device memory budgets, in bytes.
+  uint64 gpu_memory_bytes = 5;
+  // Advertised device-level memory budgets.
+  repeated GpuDevice gpu_devices = 6;
+  // Count of active jobs reported by the last poll.
+  uint32 active_jobs = 7;
+  // RFC 3339 timestamp of the first observation.
+  string first_seen_at = 8;
+  // RFC 3339 timestamp of the most recent observation.
+  string last_seen_at = 9;
+  // RFC 3339 end of the most recently reported availability window.
+  string online_until = 10;
+  // True while the server considers the agent available.
+  bool online = 11;
+}
+
+// A job delivered to an agent with the exact resource requirements of this execution.
+message AgentJob {
+  // Stable job UUID to use when reporting outcomes and signing transfers.
+  string id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+  // Pinned published graph version.
+  uint64 version = 3;
+  // UUID of the node within its graph.
+  string node_id = 4;
+  // UUID of the logical task that produced the job.
+  string task_id = 5;
+  // Canonical resource tier selected at dispatch.
+  string spec = 6;
+  // Scheduling priority. Higher values are considered before lower values.
+  int32 priority = 7;
+  // One of Scheduled, Polled, Yielded, Succeeded, Failed, or Terminated.
+  string status = 8;
+  // Effective executor configuration captured at dispatch, when included.
+  JsonValue config = 9;
+  // CPU requirement in millicores.
+  uint64 required_cpu_millicores = 10;
+  // Host memory requirement in bytes.
+  uint64 required_memory_bytes = 11;
+  // Required memory on one GPU, or zero for a CPU-only job.
+  uint64 required_gpu_memory_bytes = 12;
+  // Qualified name of the assigned GPU, omitted for CPU-only jobs and unassigned jobs.
+  optional string assigned_gpu_cdi_device = 13;
+  // RFC 3339 expiry time of the job's execution lease, if set.
+  optional string expired_at = 14;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 15;
+  // RFC 3339 timestamp when the record was last updated.
+  string updated_at = 16;
+}
+
+// Job record with management fields for filtering and diagnostics.
+message JobView {
+  // Internal monotonically increasing row ID used for pagination.
+  uint64 id = 1;
+  // Stable job UUID.
+  string uuid = 2;
+  // UUID of the logical task that produced the job.
+  string task_id = 3;
+  // Canonical resource tier selected at dispatch.
+  string spec = 4;
+  // Scheduling priority. Higher values are considered before lower values.
+  int32 priority = 5;
+  // One of Scheduled, Polled, Yielded, Succeeded, Failed, or Terminated.
+  string status = 6;
+  // Effective executor configuration captured at dispatch.
+  JsonValue config = 7;
+  // Execution lease duration in milliseconds.
+  uint64 lease_ms = 8;
+  // CPU requirement in millicores.
+  uint64 required_cpu_millicores = 9;
+  // Host memory requirement in bytes.
+  uint64 required_memory_bytes = 10;
+  // Required memory on one GPU, or zero for a CPU-only job.
+  uint64 required_gpu_memory_bytes = 11;
+  // Qualified name of the assigned GPU, omitted for CPU-only jobs and unassigned jobs.
+  optional string assigned_gpu_cdi_device = 12;
+  // Current agent UUID, absent when the job is unclaimed.
+  optional string agent_id = 13;
+  // RFC 3339 time of the most recent delivery, if delivered.
+  optional string polled_at = 14;
+  // RFC 3339 expiry time of the job's execution lease, if set.
+  optional string expired_at = 15;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 16;
+  // RFC 3339 timestamp when the record was last updated.
+  string updated_at = 17;
+  // UUID of the run.
+  string run_id = 18;
+  // Stable UUID of the node run.
+  string node_run_id = 19;
+  // CPU requirement expressed as fractional cores for display.
+  double required_cpu_cores = 20;
+}
+
+// Stored metadata of an object referenced by an asset or a job artifact.
+// Use a separately returned signature for data transfer.
+message Catalog {
+  // Internal object catalog row ID.
+  uint64 id = 1;
+  // Stable catalog UUID.
+  string uuid = 2;
+  // Logical object key.
+  string key = 3;
+  // Stored object URI, for example an s3 URI.
+  string url = 4;
+  // Exact object size in bytes.
+  uint64 size = 5;
+  // Media type of the object.
+  string format = 6;
+  // Whether the server has acknowledged the upload.
+  bool uploaded = 7;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 8;
+  // RFC 3339 timestamp when the record was last updated.
+  string updated_at = 9;
+}
+
+// Represents a signed operation requiring no additional parameters.
+message NoOperationParameters {}
+
+// Parameters of a PUT signature limited to an exact request length.
+message SizedUpload {
+  // Exact object size in bytes.
+  uint64 size = 1;
+}
+
+// Parameters of a download signature with a content disposition attachment filename.
+message AttachmentDownload {
+  // Filename offered to the browser.
+  string filename = 1;
+}
+
+// Parameters of an object storage copy operation.
+message CopyObject {
+  // Source object identified by the storage provider.
+  string source = 1;
+}
+
+// Identifies the part authorized by a multipart upload signature.
+message MultipartPart {
+  // Upload session ID returned by the object storage provider.
+  string upload_id = 1;
+  // One-based part number, from 1 through 10000.
+  uint32 part_number = 2;
+}
+
+// Identifies the multipart upload to complete or abort.
+message MultipartSession {
+  // Upload session ID returned by the object storage provider.
+  string upload_id = 1;
+}
+
+// Object storage operation authorized by a signature. Use the returned URL and
+// headers for the indicated operation without changing the signed parameters.
+message PresignOperation {
+  oneof kind {
+    // PUT the object.
+    NoOperationParameters upload = 1;
+    // PUT an object of exactly the signed size.
+    SizedUpload upload_sized = 2;
+    // GET the object.
+    NoOperationParameters download = 3;
+    // GET the object as an attachment.
+    AttachmentDownload download_attachment = 4;
+    // HEAD the object.
+    NoOperationParameters head = 5;
+    // PUT a copy using the signed source.
+    CopyObject copy = 6;
+    // DELETE the object.
+    NoOperationParameters delete = 7;
+    // POST to initialize a multipart upload.
+    NoOperationParameters create_multipart = 8;
+    // PUT one multipart part.
+    MultipartPart upload_part = 9;
+    // POST the multipart completion manifest.
+    MultipartSession complete_multipart = 10;
+    // DELETE an incomplete multipart upload.
+    MultipartSession abort_multipart = 11;
+  }
+}
+
+// A temporary URL, its authorized operation, and the headers required by the provider.
+message PresignedUrl {
+  // Absolute signed URL to use with the storage provider directly.
+  string url = 1;
+  // Storage operation allowed by the signature.
+  PresignOperation operation = 2;
+  // Headers required by the signature. Send them unchanged.
+  map<string, string> headers = 3;
+  // RFC 3339 deadline after which the storage signature is invalid.
+  string expires_at = 4;
+}
+
+// Temporary download for a job result or usage archive.
+message JobArtifactDownload {
+  // Acknowledged catalog record for the archive.
+  Catalog catalog = 1;
+  // Absolute signed URL to use with the storage provider directly.
+  string url = 2;
+  // Storage operation allowed by the signature.
+  PresignOperation operation = 3;
+  // Headers required by the signature. Send them unchanged.
+  map<string, string> headers = 4;
+  // RFC 3339 deadline after which the storage signature is invalid.
+  string expires_at = 5;
+}
+
+// Published metadata of one immutable version in the workflow asset library.
+message AssetDescriptor {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Logical name shared by all versions of an asset.
+  string name = 2;
+  // Positive version number within the logical asset name.
+  uint64 version = 3;
+  // Exact object size in bytes.
+  uint64 size = 4;
+  // Media type of the asset.
+  string format = 5;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 6;
+  // Identity that reserved or imported the asset version.
+  string created_by = 7;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 8;
+  // RFC 3339 timestamp when the asset version was published.
+  string published_at = 9;
+}
+
+// Authenticated user identity used for audit attribution.
+message AuthUser {
+  // Stable Rayflow user identifier derived from the provider and its subject.
+  string id = 1;
+  // Provider that authenticated the user.
+  string provider = 2;
+  // Provider-side subject identifier.
+  string subject = 3;
+  // Display name.
+  string name = 4;
+  // Email returned by the identity provider, when available.
+  optional string email = 5;
+}
+
+// A sign-in method available on this server.
+message LoginProvider {
+  // Identifier passed to Login for password providers.
+  string id = 1;
+  // Display label for the provider.
+  string label = 2;
+  // Either password or redirect.
+  string kind = 3;
+}
+
+message ListGraphsRequest {
+  // Restricts results to versions of this graph UUID.
+  optional string graph_id = 1;
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 2;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 3;
+}
+
+message ListGraphsResponse {
+  // The entries selected for this page.
+  repeated Dag items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message ListDraftsRequest {
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 1;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 2;
+}
+
+message ListDraftsResponse {
+  // The entries selected for this page.
+  repeated Dag items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message ReadGraphDraftRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+}
+
+message ReadGraphDraftResponse {
+  // Current draft, including its audit metadata.
+  Dag graph = 1;
+}
+
+message WriteGraphDraftRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+  // Full draft contents. Its id must match graph_id.
+  Dag graph = 2;
+  // Audit actor when authentication is disabled. Authenticated requests use the session identity.
+  optional string actor = 3;
+}
+
+message WriteGraphDraftResponse {
+  // Persisted draft with current audit metadata.
+  Dag graph = 1;
+}
+
+message PublishGraphDraftRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+  // Audit actor when authentication is disabled. Authenticated requests use the session identity.
+  optional string actor = 2;
+}
+
+message PublishGraphDraftResponse {
+  // Newly published graph. The draft remains editable.
+  Dag graph = 1;
+}
+
+message ReadGraphRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+  // Exact published version. Omit to select the latest.
+  optional uint64 version = 2;
+}
+
+message ReadGraphResponse {
+  // Published workflow snapshot.
+  Dag graph = 1;
+}
+
+message SharedGraphNodesRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+  // Published version the run currently uses.
+  uint64 from_version = 2;
+  // Target published version of the same graph.
+  uint64 version = 3;
+}
+
+message SharedGraphNodesResponse {
+  // UUIDs of shared nodes eligible for restart.
+  repeated string node_ids = 1;
+}
+
+message CompareGraphsRequest {
+  // UUID of the workflow graph.
+  string graph_id = 1;
+  // Base graph UUID, defaulting to graph_id.
+  optional string from_graph_id = 2;
+  // Exact base version.
+  uint64 from_version = 3;
+  // Exact target version.
+  uint64 version = 4;
+}
+
+message CompareGraphsResponse {
+  // Changed fields and structural differences.
+  repeated GraphChange changes = 1;
+  // Maps base node UUIDs to their display names.
+  map<string, string> before_node_names = 2;
+  // Maps target node UUIDs to their display names.
+  map<string, string> after_node_names = 3;
+}
+
+message ListRunsRequest {
+  // Restricts results to this graph UUID.
+  optional string graph_id = 1;
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 2;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 3;
+}
+
+message ListRunsResponse {
+  // The entries selected for this page.
+  repeated Run items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message InspectRunRequest {
+  // UUID of the run.
+  string run_id = 1;
+  // Exact revision to inspect. Omit to inspect the current revision.
+  optional uint64 revision = 2;
+}
+
+message InspectRunResponse {
+  // Execution run metadata.
+  Run run = 1;
+  // Published workflow snapshot.
+  Dag graph = 2;
+  // Effective node records up to the selected revision.
+  repeated RunNode node_runs = 3;
+}
+
+message PresignJobArtifactRequest {
+  // UUID of the run.
+  string run_id = 1;
+  // UUID of the node run within the selected workflow run.
+  string node_run_id = 2;
+  // Archive name, either result.json or usage.json.
+  string filename = 3;
+}
+
+message PresignJobArtifactResponse {
+  // Grant for the uploaded archive, omitted until the archive is available.
+  JobArtifactDownload artifact = 1;
+}
+
+message StartRunRequest {
+  // UUID of the dataset to process.
+  string data_id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+  // UUIDs of entry nodes to start. An empty list selects graph roots.
+  repeated string nodes = 3;
+  // Optional run annotation snapshot used to resolve node overrides.
+  Annotations annotations = 4;
+}
+
+message StartRunResponse {
+  // UUID of the command appended for the pilot to apply asynchronously.
+  string id = 1;
+}
+
+message RerunRunRequest {
+  // UUID of the dataset to process.
+  string data_id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+  // UUID of the node to restart within the graph.
+  string node = 3;
+}
+
+message RerunRunResponse {
+  // UUID of the command appended for the pilot to apply asynchronously.
+  string id = 1;
+}
+
+message UpgradeRunRequest {
+  // UUID of the dataset to process.
+  string data_id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+  // Target published version.
+  uint64 version = 3;
+  // UUID of the node to restart within the graph.
+  string node = 4;
+}
+
+message UpgradeRunResponse {
+  // UUID of the command appended for the pilot to apply asynchronously.
+  string id = 1;
+}
+
+message ResumeRunRequest {
+  // UUID of the dataset to process.
+  string data_id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+  // UUID of the node to restart within the graph.
+  string node = 3;
+}
+
+message ResumeRunResponse {
+  // UUID of the command appended for the pilot to apply asynchronously.
+  string id = 1;
+}
+
+message GetGraphStateRequest {
+  // UUID of the dataset to process.
+  string data_id = 1;
+  // UUID of the workflow graph.
+  string graph_id = 2;
+}
+
+message GetGraphStateResponse {
+  // Effective node states paired with their pinned node declarations.
+  repeated RunNode nodes = 1;
+}
+
+message DownloadRunFileRequest {
+  // UUID of the run.
+  string run_id = 1;
+  // UUID of the node within its graph.
+  string node_id = 2;
+  // Relative path of the declared input or output.
+  string file_name = 3;
+  // Artifact direction, either input or output.
+  string direction = 4;
+  // Revision to inspect. Omit for the current revision.
+  optional uint64 revision = 5;
+}
+
+message DownloadRunFileResponse {
+  // Object catalog metadata.
+  Catalog catalog = 1;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 2;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 3;
+}
+
+message ListJobsRequest {
+  // One of Scheduled, Polled, Yielded, Succeeded, Failed, or Terminated.
+  optional string status = 1;
+  // Restricts results to this agent UUID.
+  optional string agent_id = 2;
+  // Restricts results to this run UUID.
+  optional string run_id = 3;
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 4;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 5;
+}
+
+message ListJobsResponse {
+  // The entries selected for this page.
+  repeated JobView items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message EmitTaskEventRequest {
+  // UUID of the task to update.
+  string task_id = 1;
+  // One of Yield, Succeed, Fail, Terminate, or Cancel.
+  string event = 2;
+}
+
+message EmitTaskEventResponse {
+  // UUID of the appended event.
+  string id = 1;
+}
+
+message PollJobsRequest {
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 1;
+  // Maximum number of jobs to return, between 1 and 1000.
+  uint32 batch = 2;
+  // Total CPU and memory capacity before subtracting active jobs.
+  ResourceCapacity resources = 3;
+  // Per-device GPU capacity available for assignment.
+  repeated GpuDevice gpu_devices = 4;
+  // UUIDs already executing on this agent. These leases are never renewed by polling.
+  repeated string active_jobs = 5;
+  // Maximum idle wait in milliseconds. Zero polls immediately. Omit for a randomized server-selected wait.
+  optional uint64 wait_ms = 6;
+}
+
+message PollJobsResponse {
+  // Jobs delivered to this agent within the available capacity.
+  repeated AgentJob jobs = 1;
+}
+
+message CancelJobRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message CancelJobResponse {}
+
+message YieldJobRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message YieldJobResponse {}
+
+message SucceedJobRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message SucceedJobResponse {}
+
+message FailJobRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message FailJobResponse {}
+
+message TerminateJobRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message TerminateJobResponse {}
+
+message PrepareJobArtifactRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Archive name, either result.json or usage.json. Omit for result.json.
+  optional string filename = 3;
+  // Exact object size in bytes.
+  uint64 size = 4;
+}
+
+message PrepareJobArtifactResponse {
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 1;
+  // Object catalog metadata.
+  Catalog catalog = 2;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 3;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 4;
+}
+
+message CommitJobArtifactRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Archive name, either result.json or usage.json. Omit for result.json.
+  optional string filename = 3;
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 4;
+}
+
+message CommitJobArtifactResponse {
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 1;
+  // Acknowledged archive catalog.
+  Catalog catalog = 2;
+}
+
+message PrepareOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // Exact object size in bytes, when the agent knows it before uploading.
+  optional uint64 size = 4;
+  // Media type for the object to upload.
+  optional string format = 5;
+}
+
+message PrepareOutputResponse {
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 1;
+  // Object catalog metadata.
+  Catalog catalog = 2;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 3;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 4;
+}
+
+message CommitOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 4;
+}
+
+message CommitOutputResponse {
+  // UUID of the published file.
+  string file_uuid = 1;
+  // Acknowledged output catalog.
+  Catalog catalog = 2;
+}
+
+message CreateMultipartOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // Exact object size in bytes, when the agent knows it before uploading.
+  optional uint64 size = 4;
+  // Media type for the object to upload.
+  optional string format = 5;
+}
+
+message CreateMultipartOutputResponse {
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 1;
+  // Object catalog metadata.
+  Catalog catalog = 2;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 3;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 4;
+}
+
+message UploadMultipartOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 4;
+  // Upload session ID returned by the object storage provider.
+  string upload_id = 5;
+  // One-based part number, from 1 through 10000.
+  uint32 part_number = 6;
+}
+
+message UploadMultipartOutputResponse {
+  // Absolute signed URL to use with the storage provider directly.
+  string url = 1;
+  // Storage operation allowed by the signature.
+  PresignOperation operation = 2;
+  // Headers required by the signature. Send them unchanged.
+  map<string, string> headers = 3;
+  // RFC 3339 deadline after which the storage signature is invalid.
+  string expires_at = 4;
+}
+
+message CompleteMultipartOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 4;
+  // Upload session ID returned by the object storage provider.
+  string upload_id = 5;
+}
+
+message CompleteMultipartOutputResponse {
+  // Absolute signed URL to use with the storage provider directly.
+  string url = 1;
+  // Storage operation allowed by the signature.
+  PresignOperation operation = 2;
+  // Headers required by the signature. Send them unchanged.
+  map<string, string> headers = 3;
+  // RFC 3339 deadline after which the storage signature is invalid.
+  string expires_at = 4;
+}
+
+message AbortMultipartOutputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+  // UUID of the object catalog returned when the upload was prepared.
+  string catalog_uuid = 4;
+  // Upload session ID returned by the object storage provider.
+  string upload_id = 5;
+}
+
+message AbortMultipartOutputResponse {
+  // Absolute signed URL to use with the storage provider directly.
+  string url = 1;
+  // Storage operation allowed by the signature.
+  PresignOperation operation = 2;
+  // Headers required by the signature. Send them unchanged.
+  map<string, string> headers = 3;
+  // RFC 3339 deadline after which the storage signature is invalid.
+  string expires_at = 4;
+}
+
+message PresignInputRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative path declared by the graph node.
+  string filename = 3;
+}
+
+message PresignInputResponse {
+  // Object catalog metadata.
+  Catalog catalog = 1;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 2;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 3;
+}
+
+message ListAgentsRequest {
+  // When set, restricts results to online or offline agents.
+  optional bool online = 1;
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 2;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 3;
+}
+
+message ListAgentsResponse {
+  // The entries selected for this page.
+  repeated AgentView items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message ListAssetsRequest {
+  // Restricts results to this logical asset name.
+  optional string name = 1;
+  // Exclusive cursor from the previous page. Omit to start at the newest entry.
+  optional uint64 before = 2;
+  // Maximum items to return. The default is 50; supported values are 1 through 200.
+  optional uint32 limit = 3;
+}
+
+message ListAssetsResponse {
+  // The entries selected for this page.
+  repeated AssetDescriptor items = 1;
+  // Pass this value as before to continue. Omitted on the last page.
+  optional uint64 next_cursor = 2;
+}
+
+message PrepareAssetRequest {
+  // Logical name shared by all versions of an asset.
+  string name = 1;
+  // Positive version number within the logical asset name.
+  uint64 version = 2;
+  // Exact object size in bytes.
+  uint64 size = 3;
+  // Media type of the asset.
+  string format = 4;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 5;
+}
+
+message PrepareAssetResponse {
+  // Either pending with an upload grant or published with immutable metadata.
+  string state = 1;
+  // UUID of the asset version.
+  string asset_id = 2;
+  // Pending reservation UUID required by CommitAsset.
+  optional string upload_id = 3;
+  // Grant for uploading the staged object, present only while pending.
+  PresignedUrl upload = 4;
+  // Catalog for the staged or published object.
+  Catalog catalog = 5;
+  // Logical asset name, returned when already published.
+  optional string name = 6;
+  // Asset version, returned when already published.
+  optional uint64 version = 7;
+  // Object size in bytes, returned when already published.
+  optional uint64 size = 8;
+  // Media type, returned when already published.
+  optional string format = 9;
+  // Hex-encoded digest, returned when already published.
+  optional string sha256 = 10;
+  // Audit identity, returned when already published.
+  optional string created_by = 11;
+  // RFC 3339 creation time, returned when already published.
+  optional string created_at = 12;
+  // RFC 3339 publication time, returned when already published.
+  optional string published_at = 13;
+}
+
+message ReadAssetRequest {
+  // UUID of the asset version.
+  string asset_id = 1;
+}
+
+message ReadAssetResponse {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Logical name shared by all versions of an asset.
+  string name = 2;
+  // Positive version number within the logical asset name.
+  uint64 version = 3;
+  // Exact object size in bytes.
+  uint64 size = 4;
+  // Media type of the asset.
+  string format = 5;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 6;
+  // Identity that reserved or imported the asset version.
+  string created_by = 7;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 8;
+  // RFC 3339 timestamp when the asset version was published.
+  string published_at = 9;
+}
+
+message CommitAssetRequest {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Pending reservation UUID returned by PrepareAsset.
+  string upload_id = 2;
+}
+
+message CommitAssetResponse {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Logical name shared by all versions of an asset.
+  string name = 2;
+  // Positive version number within the logical asset name.
+  uint64 version = 3;
+  // Exact object size in bytes.
+  uint64 size = 4;
+  // Media type of the asset.
+  string format = 5;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 6;
+  // Identity that reserved or imported the asset version.
+  string created_by = 7;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 8;
+  // RFC 3339 timestamp when the asset version was published.
+  string published_at = 9;
+  // Acknowledged catalog for this asset version.
+  Catalog catalog = 10;
+}
+
+message DownloadAssetRequest {
+  // UUID of the asset version.
+  string asset_id = 1;
+}
+
+message DownloadAssetResponse {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 2;
+  // Object catalog metadata.
+  Catalog catalog = 3;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 4;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 5;
+}
+
+message CancelAssetRequest {
+  // Logical name shared by all versions of an asset.
+  string name = 1;
+  // Positive version number within the logical asset name.
+  uint64 version = 2;
+}
+
+// An empty response acknowledges a successful operation.
+message CancelAssetResponse {}
+
+message ImportAssetRequest {
+  // Logical name shared by all versions of an asset.
+  string name = 1;
+  // Positive version number within the logical asset name.
+  uint64 version = 2;
+  // Logical key of the existing storage object.
+  string source_key = 3;
+  // Media type of the asset.
+  string format = 4;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 5;
+}
+
+message ImportAssetResponse {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Logical name shared by all versions of an asset.
+  string name = 2;
+  // Positive version number within the logical asset name.
+  uint64 version = 3;
+  // Exact object size in bytes.
+  uint64 size = 4;
+  // Media type of the asset.
+  string format = 5;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 6;
+  // Identity that reserved or imported the asset version.
+  string created_by = 7;
+  // RFC 3339 timestamp when the record was created.
+  string created_at = 8;
+  // RFC 3339 timestamp when the asset version was published.
+  string published_at = 9;
+  // Acknowledged catalog for this asset version.
+  Catalog catalog = 10;
+}
+
+message PresignJobAssetRequest {
+  // Stable UUID of the claimed job.
+  string job_id = 1;
+  // Stable UUID of the agent submitting the request.
+  string agent_id = 2;
+  // Relative asset mount path declared on the pinned node.
+  string filename = 3;
+}
+
+message PresignJobAssetResponse {
+  // UUID of the asset version.
+  string asset_id = 1;
+  // Hex-encoded SHA-256 digest of the object.
+  string sha256 = 2;
+  // Object catalog metadata.
+  Catalog catalog = 3;
+  // Grant for the direct object storage operation.
+  PresignedUrl presigned = 4;
+  // Whether this transfer uses multipart object storage requests.
+  bool multipart = 5;
+}
+
+message ResolveUsersRequest {
+  // Stable Rayflow user IDs; unknown identities are omitted from the response.
+  repeated string ids = 1;
+}
+
+message ResolveUsersResponse {
+  // Maps the resolved user IDs to display names.
+  map<string, string> users = 1;
+}
+
+message GetProvidersRequest {}
+
+message GetProvidersResponse {
+  // Whether user authentication is enabled.
+  bool enabled = 1;
+  // Organization name shown in the login UI.
+  string company_name = 2;
+  // Public browser origin when authentication is enabled.
+  optional string public_url = 3;
+  // Available password or redirect sign-in methods.
+  repeated LoginProvider providers = 4;
+}
+
+message GetSessionRequest {}
+
+message GetSessionResponse {
+  // Authenticated identity.
+  AuthUser user = 1;
+}
+
+message LoginRequest {
+  // Password provider ID from GetProviders.
+  string provider = 1;
+  // Account name in the selected provider.
+  string username = 2;
+  // Password for the account.
+  string password = 3;
+}
+
+message LoginResponse {
+  // Newly authenticated identity.
+  AuthUser user = 1;
+}
+
+message LogoutRequest {}
+
+// An empty response acknowledges a successful operation.
+message LogoutResponse {}

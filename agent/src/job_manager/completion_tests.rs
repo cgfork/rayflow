@@ -7,12 +7,11 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{post, put},
 };
-use catalog::{PresignOperation, PresignedUrl, model::Catalog};
+use catalog::{PresignOperation, PresignedUrl, Transfer, model::Catalog};
 use futures_util::{Stream, stream};
 use jiff::Timestamp;
-use rayflow_api::{agent::ResourceCapacity, job::JobArtifactName};
 use rayflow_core::{
     graph::{Kind, Output, domain::settings::NodeSettings},
     scheduler::db::Status,
@@ -20,15 +19,20 @@ use rayflow_core::{
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
 use tokio::{fs, net::TcpListener, task::JoinHandle};
+use workflow::ResourceCapacity;
 
 use crate::{
-    client::{Client, Transfer},
+    client::Client,
     containerd::{Container, ContainerEvent, ContainerState, ExitStatus},
     job_manager::{JobUsage, UsageSummary},
     settings::Settings,
 };
 
 const TOKEN: &str = "result-fixture-fleet-credential";
+
+#[path = "../../tests/support/connect.rs"]
+mod connect;
+use connect::{RpcRequest, rpc_response};
 
 #[derive(Clone)]
 struct NoContainers;
@@ -87,7 +91,6 @@ struct ArtifactTraffic {
     commit_error: Option<StatusCode>,
     wrong_commit_catalog: Option<Uuid>,
     unuploaded_commit_catalog: bool,
-    legacy_commit_reply: bool,
     lose_commit_reply: bool,
 }
 
@@ -161,7 +164,7 @@ impl Fixture {
 async fn prepare(
     State(fixture): State<Arc<Fixture>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    RpcRequest(body): RpcRequest<Value>,
 ) -> impl IntoResponse {
     fixture.claim(&headers, &body);
     let filename = serde_json::from_value(body["filename"].clone()).unwrap();
@@ -171,7 +174,11 @@ async fn prepare(
     if let Some((status, code)) = prepare_error {
         return (
             status,
-            Json(json!({"error_code": code, "error": "prepare failed"})),
+            [("rayflow-error-code", code)],
+            Json(json!({
+                "code": if status == StatusCode::CONFLICT { "aborted" } else { "unavailable" },
+                "message": "prepare failed"
+            })),
         )
             .into_response();
     }
@@ -197,7 +204,7 @@ async fn prepare(
     };
     let mut body = json!(transfer);
     body["catalog_uuid"] = json!(fixture.catalog_id(filename));
-    Json(body).into_response()
+    rpc_response("JobService/PrepareJobArtifact", body)
 }
 
 async fn upload(
@@ -227,7 +234,7 @@ async fn upload(
 async fn commit(
     State(fixture): State<Arc<Fixture>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    RpcRequest(body): RpcRequest<Value>,
 ) -> impl IntoResponse {
     fixture.claim(&headers, &body);
     let filename = serde_json::from_value(body["filename"].clone()).unwrap();
@@ -244,25 +251,36 @@ async fn commit(
         catalog.uuid = id;
     }
     if catalog.uuid != catalog_id || !catalog.uploaded {
-        return Json(json!({"catalog_uuid": catalog_id, "catalog": catalog})).into_response();
+        return rpc_response(
+            "JobService/CommitJobArtifact",
+            json!({"catalog_uuid": catalog_id, "catalog": catalog}),
+        );
     }
     traffic.uploaded = true;
     if std::mem::take(&mut traffic.lose_commit_reply) {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
-    } else if traffic.legacy_commit_reply {
-        Json(catalog_id).into_response()
     } else {
-        Json(json!({"catalog_uuid": catalog_id, "catalog": catalog})).into_response()
+        rpc_response(
+            "JobService/CommitJobArtifact",
+            json!({"catalog_uuid": catalog_id, "catalog": catalog}),
+        )
     }
 }
 
 async fn action(
     State(fixture): State<Arc<Fixture>>,
-    Path(action): Path<String>,
+    Path(procedure): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> StatusCode {
+    RpcRequest(body): RpcRequest<Value>,
+) -> impl IntoResponse {
     fixture.claim(&headers, &body);
+    let action = match procedure.as_str() {
+        "SucceedJob" => "succeed",
+        "FailJob" => "fail",
+        "YieldJob" => "yield",
+        "TerminateJob" => "terminate",
+        _ => panic!("unexpected job procedure {procedure}"),
+    };
     let mut traffic = fixture.traffic.lock().unwrap();
     if action == "succeed" && !fixture.graph.nodes[0].outputs.is_empty() {
         assert!(
@@ -270,27 +288,32 @@ async fn action(
             "outputs must be committed before success"
         );
     }
-    traffic.calls.push(action);
-    traffic
-        .action_error
-        .take()
-        .unwrap_or(StatusCode::NO_CONTENT)
+    traffic.calls.push(action.into());
+    traffic.action_error.take().map_or_else(
+        || rpc_response(&format!("JobService/{procedure}"), ()),
+        IntoResponse::into_response,
+    )
 }
 
-async fn read_graph(State(fixture): State<Arc<Fixture>>) -> impl IntoResponse {
+async fn read_graph(
+    State(fixture): State<Arc<Fixture>>,
+    RpcRequest(body): RpcRequest<Value>,
+) -> impl IntoResponse {
+    assert_eq!(body["graph_id"], json!(fixture.graph.id));
+    assert_eq!(body["version"], json!(fixture.graph.version));
     let mut traffic = fixture.traffic.lock().unwrap();
     traffic.graph_requests += 1;
     if traffic.fail_graph {
         StatusCode::INTERNAL_SERVER_ERROR.into_response()
     } else {
-        Json(fixture.graph.clone()).into_response()
+        rpc_response("GraphService/ReadGraph", &fixture.graph)
     }
 }
 
 async fn prepare_output(
     State(fixture): State<Arc<Fixture>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    RpcRequest(body): RpcRequest<Value>,
 ) -> impl IntoResponse {
     fixture.claim(&headers, &body);
     let mut traffic = fixture.traffic.lock().unwrap();
@@ -300,7 +323,7 @@ async fn prepare_output(
     }
     assert_eq!(body["filename"], "result.bin");
     assert_eq!(body["size"], 6);
-    Json(Transfer {
+    let transfer = Transfer {
         catalog: Catalog::new(
             fixture.output_catalog_id,
             "/result.bin",
@@ -317,8 +340,10 @@ async fn prepare_output(
             operation: PresignOperation::Upload,
         },
         multipart: false,
-    })
-    .into_response()
+    };
+    let mut body = json!(transfer);
+    body["catalog_uuid"] = json!(fixture.output_catalog_id);
+    rpc_response("JobService/PrepareOutput", body)
 }
 
 async fn put_output(
@@ -340,7 +365,7 @@ async fn put_output(
 async fn commit_output(
     State(fixture): State<Arc<Fixture>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    RpcRequest(body): RpcRequest<Value>,
 ) -> impl IntoResponse {
     fixture.claim(&headers, &body);
     assert_eq!(body["catalog_uuid"], json!(fixture.output_catalog_id));
@@ -350,7 +375,18 @@ async fn commit_output(
         return status.into_response();
     }
     traffic.output_committed = true;
-    Json(Uuid::new_v4()).into_response()
+    let mut catalog = Catalog::new(
+        fixture.output_catalog_id,
+        "/result.bin",
+        "s3://outputs/result.bin",
+        6,
+        "bin",
+    );
+    catalog.uploaded = true;
+    rpc_response(
+        "JobService/CommitOutput",
+        json!({"file_uuid": Uuid::new_v4(), "catalog": catalog}),
+    )
 }
 
 struct Harness {
@@ -458,13 +494,28 @@ impl Harness {
             traffic: Default::default(),
         });
         let router = Router::new()
-            .route("/api/v1/job/result/prepare", post(prepare))
-            .route("/api/v1/job/result/commit", post(commit))
-            .route("/api/v1/job/output/prepare", post(prepare_output))
-            .route("/api/v1/job/output/commit", post(commit_output))
+            .route(
+                "/api/v1/rayflow.v1.JobService/PrepareJobArtifact",
+                post(prepare),
+            )
+            .route(
+                "/api/v1/rayflow.v1.JobService/CommitJobArtifact",
+                post(commit),
+            )
+            .route(
+                "/api/v1/rayflow.v1.JobService/PrepareOutput",
+                post(prepare_output),
+            )
+            .route(
+                "/api/v1/rayflow.v1.JobService/CommitOutput",
+                post(commit_output),
+            )
             .route("/output", put(put_output))
-            .route("/api/v1/job/{action}", post(action))
-            .route("/api/v1/graphs/{id}", get(read_graph))
+            .route("/api/v1/rayflow.v1.JobService/{procedure}", post(action))
+            .route(
+                "/api/v1/rayflow.v1.GraphService/ReadGraph",
+                post(read_graph),
+            )
             .route("/object/{filename}", put(upload))
             .route("/moved/{filename}", put(upload))
             .with_state(fixture.clone());
@@ -720,12 +771,16 @@ async fn limits_archive_requests_across_jobs_and_pauses_after_storage_is_disable
                 release.acquire().await.unwrap().forget();
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({"error_code": "RAYFLOW_STORAGE_UNAVAILABLE"})),
+                    [("rayflow-error-code", "RAYFLOW_STORAGE_UNAVAILABLE")],
+                    Json(json!({"code": "unavailable"})),
                 )
             }
         }
     };
-    let router = Router::new().route("/api/v1/job/result/prepare", post(handler));
+    let router = Router::new().route(
+        "/api/v1/rayflow.v1.JobService/PrepareJobArtifact",
+        post(handler),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
     let mut uploads = Vec::new();
@@ -819,13 +874,6 @@ async fn redirected_result_upload_is_retried_with_the_same_bytes() {
 #[tokio::test]
 async fn requires_archive_commit_acknowledgment_before_cleanup() {
     let harness = Harness::new("succeed", None).await;
-    harness
-        .fixture
-        .traffic
-        .lock()
-        .unwrap()
-        .result
-        .legacy_commit_reply = true;
     let manager = harness.manager().await;
     harness.report(&manager).await.unwrap();
     let dir = harness.metadata();

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { matchesRpc, mockRpc, rpcBody } from './rpc';
 import { toDag } from '../src/graphApi';
 import type { Graph, Run } from '../src/types';
 
@@ -14,19 +15,20 @@ const firstRun: Run = {
 };
 const olderRun: Run = { ...firstRun, id: 5, uuid: 'ac000005-0000-4000-8000-000000000005' };
 const secondRun: Run = { ...firstRun, id: 12, uuid: 'ac000002-0000-4000-8000-000000000002', graph_id: second.id };
+const olderRunCursor = '9007199254740993';
 
 async function mock(page: Page) {
-  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
-  await page.route('**/api/v1/auth/providers', (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
+  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { code: 'unimplemented', message: 'Unexpected API request' } }));
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route('**/api/v1/health', (route) => route.fulfill({ body: 'ok' }));
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [first, { ...first, name: 'Previous pipeline name', version: 1 }].map(toDag), next_cursor: 42 } }));
-  await page.route('**/api/v1/graphs?limit=200&before=42', (route) => route.fulfill({ json: { items: [second, { ...first, version: 2 }].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [first, { ...first, name: 'Previous pipeline name', version: 1 }].map(toDag), next_cursor: 42 } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: 42, graph_id: undefined }, (route) => route.fulfill({ json: { items: [second, { ...first, version: 2 }].map(toDag), next_cursor: null } }));
   for (const workflow of [first, second]) {
-    await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: toDag(workflow) }));
+    await mockRpc(page, 'GraphService/ReadGraph', { graph_id: workflow.id, version: undefined }, (route) => route.fulfill({ json: toDag(workflow) }));
   }
-  await page.route(`**/api/v1/runs?graph_id=${first.id}&limit=50`, (route) => route.fulfill({ json: { items: [firstRun], next_cursor: 8 } }));
-  await page.route(`**/api/v1/runs?graph_id=${first.id}&limit=50&before=8`, (route) => route.fulfill({ json: { items: [olderRun], next_cursor: null } }));
-  await page.route(`**/api/v1/runs?graph_id=${second.id}&limit=50`, (route) => route.fulfill({ json: { items: [secondRun], next_cursor: null } }));
+  await mockRpc(page, 'RunService/ListRuns', { graph_id: first.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [firstRun], next_cursor: olderRunCursor } }));
+  await mockRpc(page, 'RunService/ListRuns', { graph_id: first.id, limit: 50, before: olderRunCursor }, (route) => route.fulfill({ json: { items: [olderRun], next_cursor: null } }));
+  await mockRpc(page, 'RunService/ListRuns', { graph_id: second.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [secondRun], next_cursor: null } }));
 }
 
 function inspect(page: Page, run: Run) {
@@ -41,10 +43,9 @@ async function choose(page: Page, workflow: Graph) {
 
 test('Runtime requires a workflow and scopes every refresh and page to the selection', async ({ page }) => {
   await mock(page);
-  const requests: URL[] = [];
+  const requests: { graph_id?: string; limit: number; before?: number | string }[] = [];
   page.on('request', (request) => {
-    const url = new URL(request.url());
-    if (url.pathname === '/api/v1/runs') requests.push(url);
+    if (matchesRpc('RunService/ListRuns')(request)) requests.push(rpcBody<(typeof requests)[number]>(request));
   });
   await page.clock.install();
   await page.goto('/#/runtime');
@@ -64,7 +65,7 @@ test('Runtime requires a workflow and scopes every refresh and page to the selec
   await page.clock.fastForward(20_000);
   expect(requests).toHaveLength(1);
   await Promise.all([
-    page.waitForResponse(`**/api/v1/runs?graph_id=${first.id}&limit=50`),
+    page.waitForResponse((response) => matchesRpc('RunService/ListRuns', { graph_id: first.id, limit: 50, before: undefined })(response.request())),
     page.getByRole('button', { name: 'Refresh', exact: true }).click(),
   ]);
   expect(requests).toHaveLength(2);
@@ -78,9 +79,9 @@ test('Runtime requires a workflow and scopes every refresh and page to the selec
   await expect(inspect(page, olderRun)).toHaveCount(0);
   await expect(page.getByText('Page 1', { exact: true })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Find a run or data ID…' })).toHaveValue('');
-  expect(requests.every((url) => url.searchParams.has('graph_id'))).toBe(true);
-  expect(requests.some((url) => url.searchParams.get('graph_id') === first.id && url.searchParams.get('before') === '8')).toBe(true);
-  expect(requests.filter((url) => url.searchParams.get('graph_id') === second.id).every((url) => !url.searchParams.has('before'))).toBe(true);
+  expect(requests.every(({ graph_id }) => graph_id !== undefined)).toBe(true);
+  expect(requests.some(({ graph_id, before }) => graph_id === first.id && before === olderRunCursor)).toBe(true);
+  expect(requests.filter(({ graph_id }) => graph_id === second.id).every(({ before }) => before === undefined)).toBe(true);
 
   await page.getByRole('button', { name: 'Clear selected workflow' }).click();
   await expect(page.getByRole('heading', { name: 'Choose a workflow' })).toBeVisible();
@@ -93,9 +94,9 @@ test('Runtime requires a workflow and scopes every refresh and page to the selec
 test('Workflow search supports keyboard selection, ID lookup, and a scoped start command', async ({ page }) => {
   await mock(page);
   let startBody: unknown;
-  await page.route('**/api/v1/runs/start', (route) => {
-    startBody = route.request().postDataJSON();
-    return route.fulfill({ status: 202, json: { id: 'command-id' } });
+  await mockRpc(page, 'RunService/StartRun', {}, (route) => {
+    startBody = rpcBody(route.request());
+    return route.fulfill({ json: { id: 'command-id' } });
   });
   await page.goto('/#/runtime');
   const search = page.getByRole('combobox', { name: 'Search workflows' });
@@ -138,9 +139,9 @@ test('Start run validates annotation keys and submits values from editable rows'
   await page.setViewportSize({ width: 320, height: 844 });
   await mock(page);
   const bodies: unknown[] = [];
-  await page.route('**/api/v1/runs/start', (route) => {
-    bodies.push(route.request().postDataJSON());
-    return route.fulfill({ status: 202, json: { id: 'command-id' } });
+  await mockRpc(page, 'RunService/StartRun', {}, (route) => {
+    bodies.push(rpcBody(route.request()));
+    return route.fulfill({ json: { id: 'command-id' } });
   });
   await page.goto('/#/runtime');
   await choose(page, first);
@@ -188,8 +189,8 @@ test('Start run validates annotation keys and submits values from editable rows'
 test('Workflow loading errors can be retried without requesting unfiltered runs', async ({ page }) => {
   await mock(page);
   let fail = true;
-  await page.route('**/api/v1/graphs?limit=200', (route) => fail
-    ? route.fulfill({ status: 500, json: { error: 'Unable to load workflows' } })
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: undefined, graph_id: undefined }, (route) => fail
+    ? route.fulfill({ status: 500, json: { code: 'internal', message: 'Unable to load workflows' } })
     : route.fulfill({ json: { items: [first].map(toDag), next_cursor: null } }));
   await page.goto('/#/runtime');
   await page.getByRole('combobox', { name: 'Search workflows' }).click();
@@ -206,8 +207,8 @@ test('The workflow selector fits narrow screens and keeps the selected workflow 
   await page.setViewportSize({ width, height: 844 });
   await mock(page);
   const workflow = { ...first, name: 'DailyDataPipelineWithAVeryLongWorkflowNameThatStillFitsInTheHeader' };
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [workflow, second].map(toDag), next_cursor: null } }));
-  await page.route(`**/api/v1/graphs/${workflow.id}`, (route) => route.fulfill({ json: toDag(workflow) }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [workflow, second].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ReadGraph', { graph_id: workflow.id, version: undefined }, (route) => route.fulfill({ json: toDag(workflow) }));
   await page.goto('/#/runtime');
   await choose(page, workflow);
   await expect(page.locator('.workflow-picker-selected')).toBeVisible();

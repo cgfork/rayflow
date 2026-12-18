@@ -4,14 +4,12 @@
 //! headers supplied with the presigned request. Transfer checkpoints live
 //! under the job's data directory.
 
-use crate::client::Transfer as CatalogTransfer;
 use catalog::directory::{
     DIRECTORY_FORMAT, DIRECTORY_MANIFEST, DirectoryEntry, DirectoryManifest, EntryKind,
     MAX_MANIFEST_BYTES,
 };
 use catalog::path::validate_relative_path;
-use catalog::{PresignOperation, PresignedUrl};
-use rayflow_api::job::JobArtifactName;
+use catalog::{PresignOperation, PresignedUrl, Transfer as CatalogTransfer};
 use rayflow_core::graph::{Kind, domain::node::Node};
 use rayflow_core::scheduler::domain::Job;
 use sha2::{Digest, Sha256};
@@ -26,6 +24,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
 };
 use uuid::Uuid;
+use workflow::JobArtifactName;
 
 use crate::{client::Client, errors::Error, read_json, write_json};
 

@@ -1,9 +1,9 @@
 use std::time::Duration;
 
+use agent::settings::ResourceCapacity;
 use autopilot::{CommandEntry, CommandResult};
 use jiff::Timestamp;
 use pilot::Pilot;
-use rayflow_api::agent::ResourceCapacity;
 use rayflow_core::{
     errors::Error,
     execution::{

@@ -7,7 +7,7 @@ use rayflow_core::execution::db::RunConfig;
 use toasty::Json;
 use uuid::Uuid;
 
-use crate::app::{AppError, RunApp};
+use super::{AppError, RunApp};
 
 impl<S> RunApp<S> {
     /// Waits until the command log reaches `offset`.

@@ -42,7 +42,7 @@ export interface Graph {
   updated_by?: string;
   updated_at?: string;
 }
-export interface Page<T> { items: T[]; next_cursor: number | null }
+export interface Page<T> { items: T[]; next_cursor: number | string | null }
 export interface Run { id: number; uuid: string; data_id: string; graph_id: string; version: number; revision: number; created_at: string; updated_at: string }
 export type NodeStatus = 'Ready' | 'Running' | 'Pending' | 'Succeeded' | 'Failed' | 'Terminated';
 export interface NodeRun {
@@ -86,7 +86,7 @@ export interface AssetTransfer extends CatalogDownload { asset_id: string; sha25
 export type RunFileTransfer = CatalogDownload;
 export interface RunArchiveTransfer extends PresignedUrl<'download'> { catalog: Catalog }
 export type JobStatus = 'Scheduled' | 'Polled' | 'Yielded' | 'Succeeded' | 'Failed' | 'Terminated';
-export interface Job { id: number; uuid: string; task_id: string; run_id: string; node_run_id: number; status: JobStatus; required_cpu_cores: number; required_memory_bytes: number; required_gpu_memory_bytes?: number; assigned_gpu_cdi_device?: string | null; agent_id: string | null; polled_at: string | null; expired_at: string | null; created_at: string; updated_at: string }
+export interface Job { id: number; uuid: string; task_id: string; run_id: string; node_run_id: string; status: JobStatus; required_cpu_cores: number; required_memory_bytes: number; required_gpu_memory_bytes?: number; assigned_gpu_cdi_device?: string | null; agent_id: string | null; polled_at: string | null; expired_at: string | null; created_at: string; updated_at: string }
 interface GpuDevice { cdi_device: string; memory_bytes: number }
 export interface Agent { id: number; uuid: string; cpu_cores: number; memory_bytes: number; gpu_memory_bytes?: number; gpu_devices?: GpuDevice[] | null; active_jobs: number; first_seen_at: string; last_seen_at: string; online_until: string; online: boolean }
 export type Section = 'orchestration' | 'assets' | 'runtime' | 'schedule' | 'agents';

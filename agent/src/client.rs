@@ -1,45 +1,32 @@
-use catalog::model::Catalog;
-use rayflow_api::{
-    ErrorBody, PageQuery,
-    asset::{AssetTransfer, PresignJobAssetRequest},
-    graph::{ListGraphsQuery, ReadGraphQuery},
-    job::{
-        CommitJobArtifactRequest, CommitJobArtifactResponse, CommitOutputRequest,
-        CommitOutputResponse, CreateMultipartOutputRequest, JobActionRequest, JobArtifactName,
-        MultipartOutputContext, PrepareJobArtifactRequest, PrepareOutputRequest,
-        PresignInputRequest, SessionMultipartOutputRequest, UploadMultipartOutputRequest,
-    },
+use catalog::{Transfer, model::Catalog};
+use connectrpc::{
+    ConnectError, ErrorCode,
+    client::{BoxFuture, ClientBody, ClientConfig, ClientTransport},
+    http::{Request, Response},
 };
-pub use rayflow_api::{
-    job::{PollJobsRequest as PollRequest, PollJobsResponse as PollResponse},
-    run::Transfer,
-};
+use http_body_util::BodyExt;
+use rayflow_api::connect::{CodecError, to_domain, v1};
 use rayflow_core::graph::GraphStore;
 use rayflow_core::graph::domain::dag::DAG;
 use rayflow_core::pagination::{Page, PageRequest};
-use serde::{Deserialize, Serialize};
+use rayflow_core::scheduler::domain::Job;
+use reqwest::{StatusCode, header};
 use uuid::Uuid;
+use workflow::JobArtifactName;
 
 use crate::{errors::Error, settings::Settings};
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    transport: HttpTransport,
+    config: ClientConfig,
     settings: Settings,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum JobArtifactCommitAcknowledgment {
-    Committed(CommitJobArtifactResponse),
-    Legacy(Uuid),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum OutputCommitAcknowledgment {
-    Committed(CommitOutputResponse),
-    Legacy(Uuid),
+pub(crate) struct AssetGrant {
+    pub asset_id: Uuid,
+    pub sha256: String,
+    pub transfer: Transfer,
 }
 
 impl Client {
@@ -54,38 +41,37 @@ impl Client {
         size: u64,
     ) -> Result<Option<Transfer>, Error> {
         let response = self
-            .http
-            .post(format!("{}/job/result/prepare", self.base_url()))
-            .json(&PrepareJobArtifactRequest {
-                job_id,
-                agent_id,
-                filename,
+            .jobs()
+            .prepare_job_artifact(v1::PrepareJobArtifactRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: Some(filename.as_str().into()),
                 size,
+                ..Default::default()
             })
-            .send()
-            .await?;
-        if let Err(error) = response.error_for_status_ref() {
-            use reqwest::StatusCode;
-
-            let status = response.status();
-            if matches!(
-                status,
-                StatusCode::SERVICE_UNAVAILABLE | StatusCode::CONFLICT
-            ) && let Ok(body) = response.json::<ErrorBody>().await
+            .await;
+        match response {
+            Err(error)
+                if has_code(
+                    &error,
+                    ErrorCode::Unavailable,
+                    "RAYFLOW_STORAGE_UNAVAILABLE",
+                ) =>
             {
-                match (status, body.error_code.as_str()) {
-                    (StatusCode::SERVICE_UNAVAILABLE, "RAYFLOW_STORAGE_UNAVAILABLE") => {
-                        return Ok(None);
-                    }
-                    (StatusCode::CONFLICT, "RAYFLOW_JOB_RESULT_OWNER_UNKNOWN") => {
-                        return Err(Error::ClaimLost(job_id));
-                    }
-                    _ => {}
-                }
+                Ok(None)
             }
-            return Err(error.into());
+            Err(error)
+                if has_code(
+                    &error,
+                    ErrorCode::Aborted,
+                    "RAYFLOW_JOB_RESULT_OWNER_UNKNOWN",
+                ) =>
+            {
+                Err(Error::ClaimLost(job_id))
+            }
+            Err(error) => Err(error.into()),
+            Ok(response) => Ok(Some(to_domain(&response.into_owned())?)),
         }
-        Ok(Some(successful_response(response)?.json().await?))
     }
 
     /// Publishes uploaded job metadata.
@@ -97,28 +83,22 @@ impl Client {
         catalog_uuid: Uuid,
     ) -> Result<(), Error> {
         let response = self
-            .http
-            .post(format!("{}/job/result/commit", self.base_url()))
-            .json(&CommitJobArtifactRequest {
-                job_id,
-                agent_id,
-                filename,
-                catalog_uuid,
+            .jobs()
+            .commit_job_artifact(v1::CommitJobArtifactRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: Some(filename.as_str().into()),
+                catalog_uuid: catalog_uuid.to_string(),
+                ..Default::default()
             })
-            .send()
-            .await?;
-        match successful_response(response)?.json().await? {
-            JobArtifactCommitAcknowledgment::Committed(CommitJobArtifactResponse {
-                catalog_uuid: acknowledged,
-                catalog,
-            }) => {
-                verify_catalog_uuid(catalog_uuid, acknowledged)?;
-                verify_committed_catalog(catalog_uuid, &catalog)
-            }
-            JobArtifactCommitAcknowledgment::Legacy(acknowledged) => {
-                verify_catalog_uuid(catalog_uuid, acknowledged)
-            }
-        }
+            .await?
+            .into_owned();
+        let acknowledged = response
+            .catalog_uuid
+            .parse()
+            .map_err(|_| CodecError::Shape("commit catalog UUID".into()))?;
+        verify_catalog_uuid(catalog_uuid, acknowledged)?;
+        verify_committed_catalog(catalog_uuid, response.catalog.as_option())
     }
 
     /// Prepares an output catalog and returns its ordinary upload signature.
@@ -130,22 +110,18 @@ impl Client {
         size: u64,
         format: &str,
     ) -> Result<Transfer, Error> {
-        let body = PrepareOutputRequest {
-            job_id,
-            agent_id,
-            filename: filename.into(),
-            size: Some(size),
-            format: Some(format.into()),
-        };
-        let response = self
-            .http
-            .post(format!("{}/job/output/prepare", self.base_url()))
-            .json(&body)
-            .send()
-            .await?;
-        let response = claimed_response(response, job_id)?;
-        let value: serde_json::Value = response.json().await?;
-        serde_json::from_value(value.get("transfer").cloned().unwrap_or(value)).map_err(Into::into)
+        let result = self
+            .jobs()
+            .prepare_output(v1::PrepareOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                size: Some(size),
+                format: Some(format.into()),
+                ..Default::default()
+            })
+            .await;
+        Ok(to_domain(&claim_result(job_id, result)?.into_owned())?)
     }
 
     pub async fn commit_upload(
@@ -155,24 +131,22 @@ impl Client {
         filename: &str,
         catalog_uuid: Uuid,
     ) -> Result<(), Error> {
-        let body = CommitOutputRequest {
-            job_id,
-            agent_id,
-            filename: filename.into(),
-            catalog_uuid,
-        };
-        let response = self
-            .http
-            .post(format!("{}/job/output/commit", self.base_url()))
-            .json(&body)
-            .send()
-            .await?;
-        match claimed_response(response, job_id)?.json().await? {
-            OutputCommitAcknowledgment::Committed(CommitOutputResponse { catalog, .. }) => {
-                verify_committed_catalog(catalog_uuid, &catalog)
-            }
-            OutputCommitAcknowledgment::Legacy(_file_uuid) => Ok(()),
-        }
+        let result = self
+            .jobs()
+            .commit_output(v1::CommitOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                catalog_uuid: catalog_uuid.to_string(),
+                ..Default::default()
+            })
+            .await;
+        let response = claim_result(job_id, result)?.into_owned();
+        response
+            .file_uuid
+            .parse::<Uuid>()
+            .map_err(|_| CodecError::Shape("commit file UUID".into()))?;
+        verify_committed_catalog(catalog_uuid, response.catalog.as_option())
     }
 
     pub async fn create_multipart_upload(
@@ -183,37 +157,18 @@ impl Client {
         size: u64,
         format: &str,
     ) -> Result<Transfer, Error> {
-        let body = CreateMultipartOutputRequest {
-            job_id,
-            agent_id,
-            filename: filename.into(),
-            size: Some(size),
-            format: Some(format.into()),
-        };
-        let response = self
-            .http
-            .post(format!("{}/job/output/multipart/create", self.base_url()))
-            .json(&body)
-            .send()
-            .await?;
-        let response = claimed_response(response, job_id)?;
-        let value: serde_json::Value = response.json().await?;
-        serde_json::from_value(value.get("transfer").cloned().unwrap_or(value)).map_err(Into::into)
-    }
-
-    async fn presign_multipart(
-        &self,
-        path: &str,
-        job_id: Uuid,
-        request: &impl Serialize,
-    ) -> Result<catalog::PresignedUrl, Error> {
-        let response = self
-            .http
-            .post(format!("{}{path}", self.base_url()))
-            .json(request)
-            .send()
-            .await?;
-        Ok(claimed_response(response, job_id)?.json().await?)
+        let result = self
+            .jobs()
+            .create_multipart_output(v1::CreateMultipartOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                size: Some(size),
+                format: Some(format.into()),
+                ..Default::default()
+            })
+            .await;
+        Ok(to_domain(&claim_result(job_id, result)?.into_owned())?)
     }
 
     pub async fn upload_multipart_part(
@@ -225,21 +180,19 @@ impl Client {
         upload_id: &str,
         part_number: u32,
     ) -> Result<catalog::PresignedUrl, Error> {
-        self.presign_multipart(
-            "/job/output/multipart/upload",
-            job_id,
-            &UploadMultipartOutputRequest {
-                context: MultipartOutputContext {
-                    job_id,
-                    agent_id,
-                    filename: filename.into(),
-                    catalog_uuid,
-                },
+        let result = self
+            .jobs()
+            .upload_multipart_output(v1::UploadMultipartOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                catalog_uuid: catalog_uuid.to_string(),
                 upload_id: upload_id.into(),
                 part_number,
-            },
-        )
-        .await
+                ..Default::default()
+            })
+            .await;
+        Ok(to_domain(&claim_result(job_id, result)?.into_owned())?)
     }
 
     pub async fn complete_multipart_upload(
@@ -250,20 +203,18 @@ impl Client {
         catalog_uuid: Uuid,
         upload_id: &str,
     ) -> Result<catalog::PresignedUrl, Error> {
-        self.presign_multipart(
-            "/job/output/multipart/complete",
-            job_id,
-            &SessionMultipartOutputRequest {
-                context: MultipartOutputContext {
-                    job_id,
-                    agent_id,
-                    filename: filename.into(),
-                    catalog_uuid,
-                },
+        let result = self
+            .jobs()
+            .complete_multipart_output(v1::CompleteMultipartOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                catalog_uuid: catalog_uuid.to_string(),
                 upload_id: upload_id.into(),
-            },
-        )
-        .await
+                ..Default::default()
+            })
+            .await;
+        Ok(to_domain(&claim_result(job_id, result)?.into_owned())?)
     }
 
     pub async fn abort_multipart_upload(
@@ -274,20 +225,18 @@ impl Client {
         catalog_uuid: Uuid,
         upload_id: &str,
     ) -> Result<catalog::PresignedUrl, Error> {
-        self.presign_multipart(
-            "/job/output/multipart/abort",
-            job_id,
-            &SessionMultipartOutputRequest {
-                context: MultipartOutputContext {
-                    job_id,
-                    agent_id,
-                    filename: filename.into(),
-                    catalog_uuid,
-                },
+        let result = self
+            .jobs()
+            .abort_multipart_output(v1::AbortMultipartOutputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                catalog_uuid: catalog_uuid.to_string(),
                 upload_id: upload_id.into(),
-            },
-        )
-        .await
+                ..Default::default()
+            })
+            .await;
+        Ok(to_domain(&claim_result(job_id, result)?.into_owned())?)
     }
 
     pub async fn download_input(
@@ -296,21 +245,20 @@ impl Client {
         agent_id: Uuid,
         filename: &str,
     ) -> Result<Option<Transfer>, Error> {
-        let body = PresignInputRequest {
-            job_id,
-            agent_id,
-            filename: filename.into(),
-        };
         let response = self
-            .http
-            .post(format!("{}/job/input/presign", self.base_url()))
-            .json(&body)
-            .send()
-            .await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            .jobs()
+            .presign_input(v1::PresignInputRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                ..Default::default()
+            })
+            .await;
+        match response {
+            Err(error) if error.http_status() == StatusCode::NOT_FOUND => Ok(None),
+            Err(error) => Err(error.into()),
+            Ok(response) => Ok(Some(to_domain(&response.into_owned())?)),
         }
-        Ok(Some(response.error_for_status()?.json().await?))
     }
 
     pub(crate) async fn download_asset(
@@ -318,43 +266,55 @@ impl Client {
         job_id: Uuid,
         agent_id: Uuid,
         filename: &str,
-    ) -> Result<AssetTransfer, Error> {
-        let body = PresignJobAssetRequest {
-            job_id,
-            agent_id,
-            filename: filename.into(),
-        };
-        Ok(self
-            .http
-            .post(format!("{}/job/asset/presign", self.base_url()))
-            .json(&body)
-            .send()
+    ) -> Result<AssetGrant, Error> {
+        let response = v1::AssetServiceClient::new(self.transport.clone(), self.config.clone())
+            .presign_job_asset(v1::PresignJobAssetRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                filename: filename.into(),
+                ..Default::default()
+            })
             .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .into_owned();
+        let transfer = to_domain(&response)?;
+        let asset_id = response
+            .asset_id
+            .parse()
+            .map_err(|_| CodecError::Shape("download grant asset UUID".into()))?;
+        Ok(AssetGrant {
+            asset_id,
+            sha256: response.sha256,
+            transfer,
+        })
     }
 
     pub fn new(settings: Settings) -> Result<Self, Error> {
         if settings.request_timeout.is_zero() {
             return Err(Error::Settings("request timeout must be positive"));
         }
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = header::HeaderMap::new();
         if let Some(token) = &settings.auth_token {
             if token.is_empty() {
                 return Err(Error::Settings("auth_token must not be empty"));
             }
-            let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| Error::Settings("auth_token must be a valid HTTP header"))?;
             value.set_sensitive(true);
-            headers.insert(reqwest::header::AUTHORIZATION, value);
+            headers.insert(header::AUTHORIZATION, value);
         }
+        let base = format!("{}/api/v1", settings.server_url.trim_end_matches('/'))
+            .parse()
+            .map_err(|_| Error::Settings("server_url must be a valid HTTP URI"))?;
+        let config = ClientConfig::new(base)
+            .with_default_timeout(settings.request_timeout)
+            .with_default_headers(headers);
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(settings.request_timeout)
+            .build()?;
         Ok(Self {
-            http: reqwest::Client::builder()
-                .default_headers(headers)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(settings.request_timeout)
-                .build()?,
+            transport: HttpTransport(http),
+            config,
             settings,
         })
     }
@@ -363,61 +323,79 @@ impl Client {
         &self.settings
     }
 
-    fn base_url(&self) -> String {
-        format!("{}/api/v1", self.settings.server_url.trim_end_matches('/'))
+    fn jobs(&self) -> v1::JobServiceClient<HttpTransport> {
+        v1::JobServiceClient::new(self.transport.clone(), self.config.clone())
     }
 
-    pub async fn poll(&self, request: &PollRequest) -> Result<PollResponse, Error> {
-        Ok(self
-            .http
-            .post(format!("{}/jobs/poll", self.base_url()))
-            .json(request)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+    pub async fn poll(&self, request: v1::PollJobsRequest) -> Result<Vec<Job>, Error> {
+        let response = self.jobs().poll_jobs(request).await?;
+        response
+            .into_owned()
+            .jobs
+            .iter()
+            .map(|job| to_domain(job).map_err(Error::from))
+            .collect()
     }
 
     /// Reads a published graph, optionally selecting an exact version.
     pub async fn graph(&self, graph_id: Uuid, version: Option<u64>) -> Result<DAG, Error> {
-        Ok(self
-            .http
-            .get(format!("{}/graphs/{graph_id}", self.base_url()))
-            .query(&ReadGraphQuery { version })
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+        let response = v1::GraphServiceClient::new(self.transport.clone(), self.config.clone())
+            .read_graph(v1::ReadGraphRequest {
+                graph_id: graph_id.to_string(),
+                version,
+                ..Default::default()
+            })
+            .await?;
+        Ok(to_domain(&response.into_owned())?)
     }
 
     pub async fn fail(&self, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
-        self.job_action("fail", agent_id, job_id).await
+        let response = self
+            .jobs()
+            .fail_job(v1::FailJobRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                ..Default::default()
+            })
+            .await;
+        claim_result(job_id, response).map(|_| ())
     }
 
     /// Reports a yielded job so its node can be resumed later.
     pub async fn yield_job(&self, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
-        self.job_action("yield", agent_id, job_id).await
+        let response = self
+            .jobs()
+            .yield_job(v1::YieldJobRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                ..Default::default()
+            })
+            .await;
+        claim_result(job_id, response).map(|_| ())
     }
 
     pub async fn succeed(&self, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
-        self.job_action("succeed", agent_id, job_id).await
+        let response = self
+            .jobs()
+            .succeed_job(v1::SucceedJobRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                ..Default::default()
+            })
+            .await;
+        claim_result(job_id, response).map(|_| ())
     }
 
     pub async fn terminate(&self, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
-        self.job_action("terminate", agent_id, job_id).await
-    }
-
-    async fn job_action(&self, action: &str, agent_id: Uuid, job_id: Uuid) -> Result<(), Error> {
         let response = self
-            .http
-            .post(format!("{}/job/{action}", self.base_url()))
-            .json(&JobActionRequest { job_id, agent_id })
-            .send()
-            .await?;
-        claimed_response(response, job_id)?;
-        Ok(())
+            .jobs()
+            .terminate_job(v1::TerminateJobRequest {
+                job_id: job_id.to_string(),
+                agent_id: agent_id.to_string(),
+                ..Default::default()
+            })
+            .await;
+        claim_result(job_id, response).map(|_| ())
     }
 }
 
@@ -428,7 +406,9 @@ fn verify_catalog_uuid(expected: Uuid, actual: Uuid) -> Result<(), Error> {
     Ok(())
 }
 
-fn verify_committed_catalog(expected: Uuid, catalog: &Catalog) -> Result<(), Error> {
+fn verify_committed_catalog(expected: Uuid, catalog: Option<&v1::Catalog>) -> Result<(), Error> {
+    let catalog: Catalog =
+        to_domain(catalog.ok_or_else(|| CodecError::Shape("commit catalog".into()))?)?;
     verify_catalog_uuid(expected, catalog.uuid)?;
     if !catalog.uploaded {
         return Err(Error::Artifact("committed catalog must be uploaded".into()));
@@ -436,21 +416,66 @@ fn verify_committed_catalog(expected: Uuid, catalog: &Catalog) -> Result<(), Err
     Ok(())
 }
 
-/// Only claim-scoped Rayflow API conflicts mean ownership was lost. Object
-/// storage conflicts remain transfer errors so callers can retry them.
-fn claimed_response(response: reqwest::Response, job_id: Uuid) -> Result<reqwest::Response, Error> {
-    if response.status() == reqwest::StatusCode::CONFLICT {
-        return Err(Error::ClaimLost(job_id));
-    }
-    successful_response(response)
+fn has_code(error: &ConnectError, code: ErrorCode, business_code: &str) -> bool {
+    error.code == code
+        && error
+            .response_headers()
+            .get("rayflow-error-code")
+            .is_some_and(|value| value == business_code)
 }
 
-fn successful_response(response: reqwest::Response) -> Result<reqwest::Response, Error> {
-    let response = response.error_for_status()?;
-    if !response.status().is_success() {
-        return Err(Error::UnexpectedStatus(response.status()));
+fn claim_result<T>(job_id: Uuid, result: Result<T, ConnectError>) -> Result<T, Error> {
+    match result {
+        Err(error) if error.http_status() == StatusCode::CONFLICT => Err(Error::ClaimLost(job_id)),
+        result => result.map_err(Error::from),
     }
-    Ok(response)
+}
+
+/// Reuses the agent's HTTP settings with the generated Connect client.
+#[derive(Clone)]
+struct HttpTransport(reqwest::Client);
+
+impl ClientTransport for HttpTransport {
+    type ResponseBody = reqwest::Body;
+    type Error = ConnectError;
+
+    fn send(
+        &self,
+        request: Request<ClientBody>,
+    ) -> BoxFuture<'static, Result<Response<Self::ResponseBody>, Self::Error>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            let response = client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers)
+                .body(bytes)
+                .send()
+                .await
+                .map_err(|error| ConnectError::unavailable_from_transport("agent RPC", error))?;
+            let status = response.status();
+            if status.is_redirection() {
+                return Err(
+                    ConnectError::unknown("unexpected RPC redirect").with_http_status(status)
+                );
+            }
+            // Preserve the status of a proxy response that has no Connect error body.
+            if let Err(error) = response.error_for_status_ref()
+                && !response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+            {
+                return Err(
+                    ConnectError::unknown("HTTP error without a Connect response")
+                        .with_http_status(status)
+                        .with_source(error),
+                );
+            }
+            Ok(response.into())
+        })
+    }
 }
 
 impl GraphStore<Uuid> for Client {
@@ -462,22 +487,18 @@ impl GraphStore<Uuid> for Client {
         page: PageRequest,
         graph_id: Option<Uuid>,
     ) -> Result<Page<Self::G>, Error> {
-        Ok(self
-            .http
-            .get(format!("{}/graphs", self.base_url()))
-            .query(&PageQuery {
+        let response = v1::GraphServiceClient::new(self.transport.clone(), self.config.clone())
+            .list_graphs(v1::ListGraphsRequest {
+                graph_id: graph_id.map(|id| id.to_string()),
                 before: page.before(),
-                limit: Some(page.limit()),
+                limit: Some(page.limit() as u32),
+                ..Default::default()
             })
-            .query(&ListGraphsQuery { graph_id })
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+            .await?;
+        Ok(to_domain(&response.into_owned())?)
     }
 
-    async fn load(&mut self, graph_id: Uuid, version: Option<u64>) -> Result<DAG, Error> {
+    async fn load(&mut self, graph_id: Uuid, version: Option<u64>) -> Result<Self::G, Error> {
         self.graph(graph_id, version).await
     }
 }

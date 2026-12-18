@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { api, dateTime, isHttpDownloadUrl, memory, useRemote } from './api';
+import { api, dateTime, isHttpDownloadUrl, memory, rpcKey, useRemote } from './api';
 import { Details, ErrorBanner } from './components';
 import type { RunArchiveTransfer } from './types';
 
@@ -70,9 +70,11 @@ function UsageDetails({ summary }: { summary: UsageSummary }) {
 }
 
 export function useNodeArchives(runId: string, nodeRunId: string | undefined) {
-  const path = nodeRunId ? `/runs/${runId}/node-runs/${nodeRunId}/artifacts` : null;
-  const result = useRemote(path && `${path}/result.json`, downloadArchive<JobResult>);
-  const usage = useRemote(path && `${path}/usage.json`, downloadArchive<JobUsage>);
+  const archive = (filename: string) => nodeRunId
+    ? rpcKey('RunService/PresignJobArtifact', { run_id: runId, node_run_id: nodeRunId, filename })
+    : null;
+  const result = useRemote(archive('result.json'), downloadArchive<JobResult>);
+  const usage = useRemote(archive('usage.json'), downloadArchive<JobUsage>);
   return { result, usage };
 }
 

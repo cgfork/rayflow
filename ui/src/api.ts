@@ -1,29 +1,40 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Code, ConnectError } from '@connectrpc/connect';
+import { createConnectTransport } from '@connectrpc/connect-web';
+import { createRpcClient } from './rpc';
 import type { Page } from './types';
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public code: Code, message: string) { super(message); }
 }
 
-export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await fetch(`/api/v1${path}`, {
-    ...options,
-    credentials: 'same-origin',
-    headers: { 'X-Rayflow-Request': '1', ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers },
-  });
-  if (!response.ok) {
-    if (response.status === 401 && !path.startsWith('/auth/')) window.dispatchEvent(new Event('rayflow:unauthorized'));
-    const text = await response.text();
-    let message = text || `Request failed (${response.status})`;
-    try { message = JSON.parse(text).error || message; } catch { message = text || message; }
-    throw new ApiError(response.status, message);
+let client: ReturnType<typeof createRpcClient> | undefined;
+
+export function rpcKey(procedure: string, payload: object = {}): string {
+  return JSON.stringify([procedure, payload]);
+}
+
+export function api<T>(key: string, options?: RequestInit): Promise<T> {
+  const [procedure, payload] = JSON.parse(key) as [string, object];
+  return send<T>(procedure, payload, options);
+}
+
+export async function send<T>(procedure: string, payload: object = {}, options: RequestInit = {}): Promise<T> {
+  client ??= createRpcClient(createConnectTransport({
+    baseUrl: `${window.location.origin}/api/v1`,
+    fetch: (input, init) => fetch(input, { ...init, credentials: 'same-origin' }),
+  }));
+  const headers = new Headers(options.headers);
+  headers.set('X-Rayflow-Request', '1');
+  try {
+    return await client(procedure, payload, { headers, signal: options.signal ?? undefined }) as T;
+  } catch (failure) {
+    const error = ConnectError.from(failure);
+    if (error.code === Code.Unauthenticated && !procedure.startsWith('AuthService/')) {
+      window.dispatchEvent(new Event('rayflow:unauthorized'));
+    }
+    throw new ApiError(error.code, error.rawMessage);
   }
-  if (response.status === 204) return undefined as T;
-  return response.json();
-}
-
-export function send<T>(path: string, body: unknown, method = 'POST') {
-  return api<T>(path, { method, body: JSON.stringify(body) });
 }
 
 export function isHttpDownloadUrl(url: unknown): url is string {
@@ -64,13 +75,15 @@ export function useRemote<T>(
 }
 
 export function usePaged<T>(
-  path: string | null,
+  procedure: string | null,
+  payload: object = {},
   request: (path: string, options: RequestInit) => Promise<Page<T>> = api<Page<T>>,
 ) {
-  const [navigation, setNavigation] = useState<{ path: string | null; cursors: (number | undefined)[] }>({ path, cursors: [undefined] });
+  const path = procedure === null ? null : rpcKey(procedure, payload);
+  const [navigation, setNavigation] = useState<{ path: string | null; cursors: (number | string | undefined)[] }>({ path, cursors: [undefined] });
   const cursors = navigation.path === path ? navigation.cursors : [undefined];
   const before = cursors[cursors.length - 1];
-  const result = useRemote<Page<T>>(path === null ? null : `${path}${path.includes('?') ? '&' : '?'}limit=50${before === undefined ? '' : `&before=${before}`}`, request);
+  const result = useRemote<Page<T>>(procedure === null ? null : rpcKey(procedure, { ...payload, limit: 50, before }), request);
   return { ...result, page: cursors.length,
     next: () => { if (result.data?.next_cursor != null) setNavigation({ path, cursors: [...cursors, result.data.next_cursor] }); },
     previous: () => setNavigation({ path, cursors: cursors.slice(0, -1) }),

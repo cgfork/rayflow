@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { fromDag, toDag } from '../src/graphApi';
+import { fromDag, toDag, type Dag } from '../src/graphApi';
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { matchesRpc, mockRpc, rpcBody } from './rpc';
 import type { AssetTransfer, AssetVersion, Catalog, Graph, GraphNode, PrepareAssetResponse, PublishedAsset, Run } from '../src/types';
 
 const api = '/api/v1';
@@ -46,13 +47,13 @@ const olderCleanup = graph(cleanup.id, cleanup.name, 2, ['List candidates', 'Rem
 const firstCleanup = { ...cleanup, version: 1 };
 
 async function mockGraphs(page: Page) {
-  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { error: 'Unexpected API request' } }));
-  await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
+  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 501, json: { code: 'unimplemented', message: 'Unexpected API request' } }));
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route(`**${api}/health`, (route) => route.fulfill({ body: 'ok' }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, report, telemetry].map(toDag), next_cursor: cursor } }));
-  await page.route(`**${api}/graph_drafts?limit=50&before=${cursor}`, (route) => route.fulfill({ json: { items: [history].map(toDag), next_cursor: null } }));
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: publishedCursor } }));
-  await page.route(`**${api}/graphs?limit=50&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [firstCleanup].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [ingest, report, telemetry].map(toDag), next_cursor: cursor } }));
+  await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: cursor }, (route) => route.fulfill({ json: { items: [history].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 50, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: publishedCursor } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 50, before: publishedCursor, graph_id: undefined }, (route) => route.fulfill({ json: { items: [firstCleanup].map(toDag), next_cursor: null } }));
 }
 
 function draftTable(page: Page) {
@@ -115,7 +116,7 @@ test('Ready to publish has equal spacing above and below on desktop and mobile',
   const desktop = { width: 1440, height: 1400 };
   await page.setViewportSize(desktop);
   await mockGraphs(page);
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => route.fulfill({ json: toDag(report) }));
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(report) }));
   await page.goto(home);
   await draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click();
 
@@ -156,13 +157,14 @@ test('CEL annotation overrides can be added, edited, saved, and removed before p
   const existing = { annotation_match: 'has(annotations.dataset)', config: null, resource: null, timeout: '2m' };
   let draft: Graph = { ...report, nodes: [{ ...node, settings: { ...node.settings, overrides: { legacy: existing } } }] };
   let published: Graph | undefined;
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: report.id }, (route) => {
+    draft = fromDag(rpcBody<{ graph: Dag }>(route.request()).graph);
     return route.fulfill({ json: toDag(draft) });
   });
-  await page.route(`**${api}/graphs/${report.id}/publish`, (route) => {
+  await mockRpc(page, 'GraphService/PublishGraphDraft', { graph_id: report.id }, (route) => {
     published = { ...draft, version: 1 };
-    return route.fulfill({ status: 201, json: toDag(published) });
+    return route.fulfill({ json: toDag(published) });
   });
 
   await page.goto(home);
@@ -209,7 +211,7 @@ test('CEL annotation overrides can be added, edited, saved, and removed before p
   expect(draft.nodes[0].settings).toEqual({
     ...node.settings,
     resource: { ...node.settings.resource, gpu_memory_bytes: 2048 * 1048576 },
-    overrides: { dataset: { annotation_match: existing.annotation_match }, priority },
+    overrides: { dataset: { annotation_match: existing.annotation_match, config: null, resource: null, timeout: null }, priority },
   });
 
   await gpuMemory.clear();
@@ -217,15 +219,16 @@ test('CEL annotation overrides can be added, edited, saved, and removed before p
   await page.getByRole('button', { name: 'Publish', exact: true }).click();
   await page.getByRole('dialog', { name: 'Publish workflow' }).getByRole('button', { name: 'Publish version' }).click();
   await expect(page.getByText(`Published ${report.name} · v1.`, { exact: true })).toBeVisible();
-  expect(published?.nodes[0].settings.resource).toEqual(node.settings.resource);
+  expect(published?.nodes[0].settings.resource).toEqual({ ...node.settings.resource, gpu_memory_bytes: null });
   expect(published?.nodes[0].settings.overrides).toEqual({ priority });
 });
 
 test('Docker configuration code editor marks syntax errors and saves a JSON object', async ({ page }) => {
   await mockGraphs(page);
   let draft = report;
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: report.id }, (route) => {
+    draft = fromDag(rpcBody<{ graph: Dag }>(route.request()).graph);
     return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
@@ -261,8 +264,9 @@ test('Node Properties saves Docker arguments and environment entries from the fo
   const node = report.nodes[0];
   const config = { ...node.settings.config, env: ['DISABLE_FROM_IMAGE', 'MODE=old'], working_dir: '/app' };
   let draft: Graph = { ...report, nodes: [{ ...node, settings: { ...node.settings, config } }] };
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: report.id }, (route) => {
+    draft = fromDag(rpcBody<{ graph: Dag }>(route.request()).graph);
     return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
@@ -302,8 +306,9 @@ test('Node Properties saves Docker arguments and environment entries from the fo
 test('The draft editor saves output kinds and converts legacy multi-file JSON', async ({ page }) => {
   await mockGraphs(page);
   let draft = report;
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: report.id }, (route) => {
+    draft = fromDag(rpcBody<{ graph: Dag }>(route.request()).graph);
     return route.fulfill({ json: toDag(draft) });
   });
   await page.goto(home);
@@ -358,15 +363,15 @@ test('The browser uploads a shared asset to RustFS and pins it on a node', async
   let committed = false;
   let uploaded = false;
   let draft = report;
-  await page.route(`**${api}/assets?limit=50`, (route) => route.fulfill({
+  await mockRpc(page, 'AssetService/ListAssets', { limit: 50, before: undefined }, (route) => route.fulfill({
     json: { items: committed ? [asset] : [], next_cursor: null },
   }));
-  await page.route(`**${api}/assets/${asset.asset_id}`, (route) => route.fulfill({ json: asset }));
-  await page.route(`**${api}/assets/prepare`, (route) => {
-    expect(route.request().postDataJSON()).toEqual({
+  await mockRpc(page, 'AssetService/ReadAsset', { asset_id: asset.asset_id }, (route) => route.fulfill({ json: asset }));
+  await mockRpc(page, 'AssetService/PrepareAsset', {}, (route) => {
+    expect(rpcBody(route.request())).toEqual({
       name: asset.name, version: asset.version, size: asset.size, format: asset.format, sha256: asset.sha256,
     });
-    if (abandoned) return route.fulfill({ status: 409, json: { error: 'The asset version is already reserved.' } });
+    if (abandoned) return route.fulfill({ status: 409, json: { code: 'already_exists', message: 'The asset version is already reserved.' } });
     return route.fulfill({ json: {
       state: 'pending', asset_id: asset.asset_id, upload_id: uploadId,
       catalog: {
@@ -377,11 +382,11 @@ test('The browser uploads a shared asset to RustFS and pins it on a node', async
       upload: { operation: 'upload', url: uploadUrl, headers: { 'x-upload-marker': 'staging' }, expires_at: expiresAt },
     } satisfies PrepareAssetResponse });
   });
-  await page.route(`**${api}/assets/${asset.name}/versions/${asset.version}/cancel`, (route) => {
+  await mockRpc(page, 'AssetService/CancelAsset', { name: asset.name, version: asset.version }, (route) => {
     expect(route.request().method()).toBe('POST');
-    expect(route.request().postDataJSON()).toEqual({});
+    expect(rpcBody(route.request())).toEqual({ name: asset.name, version: asset.version });
     abandoned = false;
-    return route.fulfill({ status: 204 });
+    return route.fulfill({ json: null });
   });
   await page.route(uploadUrl, (route) => {
     const request = route.request();
@@ -395,13 +400,13 @@ test('The browser uploads a shared asset to RustFS and pins it on a node', async
     uploaded = true;
     return route.fulfill({ status: 200, headers });
   });
-  await page.route(`**${api}/assets/${asset.asset_id}/commit`, (route) => {
+  await mockRpc(page, 'AssetService/CommitAsset', { asset_id: asset.asset_id }, (route) => {
     expect(uploaded).toBe(true);
-    expect(route.request().postDataJSON()).toEqual({ upload_id: uploadId });
+    expect(rpcBody(route.request())).toEqual({ asset_id: asset.asset_id, upload_id: uploadId });
     committed = true;
     return route.fulfill({ json: { ...asset, catalog } satisfies PublishedAsset });
   });
-  await page.route(`**${api}/assets/${asset.asset_id}/download`, (route) => route.fulfill({
+  await mockRpc(page, 'AssetService/DownloadAsset', { asset_id: asset.asset_id }, (route) => route.fulfill({
     json: {
       asset_id: asset.asset_id, sha256: asset.sha256, catalog, multipart: false,
       presigned: { operation: 'download', url: downloadUrl, headers: {}, expires_at: expiresAt },
@@ -411,8 +416,9 @@ test('The browser uploads a shared asset to RustFS and pins it on a node', async
     headers: { 'content-type': 'text/html', 'content-disposition': `attachment; filename="${asset.name}"` },
     body: script,
   }));
-  await page.route(`**${api}/graphs/${report.id}/draft`, (route) => {
-    if (route.request().method() === 'PUT') draft = fromDag(route.request().postDataJSON().graph);
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: report.id }, (route) => {
+    draft = fromDag(rpcBody<{ graph: Dag }>(route.request()).graph);
     return route.fulfill({ json: toDag(draft) });
   });
 
@@ -501,16 +507,16 @@ test('Audit names resolve historical users while preserving the stored identitie
   const otherDraft = { ...report, created_by: adminId, updated_by: unknownId };
   const published = { ...ingestVersion, created_by: adminId, updated_by: publisherId };
   await mockGraphs(page);
-  await page.route(`**${api}/auth/providers`, (route) => route.fulfill({ json: { enabled: true, providers: [] } }));
-  await page.route(`**${api}/auth/me`, (route) => route.fulfill({ json: reviewer }));
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [draft, otherDraft].map(toDag), next_cursor: null } }));
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [published].map(toDag), next_cursor: null } }));
-  const draftPath = `**${api}/graphs/${draft.id}/draft`;
-  await page.route(draftPath, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: { enabled: true, providers: [] } }));
+  await mockRpc(page, 'AuthService/GetSession', {}, (route) => route.fulfill({ json: reviewer }));
+  await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [draft, otherDraft].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 50, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [published].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: draft.id }, (route) => route.fulfill({ json: toDag(draft) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: draft.id }, (route) => route.fulfill({ json: toDag(draft) }));
   const batches: { method: string; ids: string[] }[] = [];
-  await page.route(`**${api}/users/resolve`, (route) => {
+  await mockRpc(page, 'UserService/ResolveUsers', {}, (route) => {
     const request = route.request();
-    const { ids }: { ids: string[] } = request.postDataJSON();
+    const { ids } = rpcBody<{ ids: string[] }>(request);
     batches.push({ method: request.method(), ids });
     return route.fulfill({ json: Object.fromEntries(ids.filter((id) => id in names).map((id) => [id, names[id]])) });
   });
@@ -527,11 +533,10 @@ test('Audit names resolve historical users while preserving the stored identitie
   await selectedDraft.getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Workflow name' })).toHaveValue(draft.name);
   const [save] = await Promise.all([
-    page.waitForRequest(draftPath),
+    page.waitForRequest(matchesRpc('GraphService/WriteGraphDraft', { graph_id: draft.id })),
     page.getByRole('button', { name: 'Save draft' }).click(),
   ]);
-  expect(save.method()).toBe('PUT');
-  expect(save.postDataJSON()).toMatchObject({ actor: reviewer.id, graph: toDag(draft) });
+  expect(rpcBody(save)).toMatchObject({ graph_id: draft.id, actor: reviewer.id, graph: toDag(draft) });
   await expect(page.getByText('Draft saved.', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Back to workflows' }).click();
   await page.getByRole('button', { name: 'Published versions', exact: true }).click();
@@ -564,8 +569,8 @@ test('Search, sorting, and favorites apply to the current page', async ({ page }
   await search.fill(history.name);
   await expect(page.getByRole('heading', { name: 'No matching workflows' })).toBeVisible();
   const nextPage = page.getByRole('button', { name: 'Next page' });
-  const [request] = await Promise.all([page.waitForRequest(`**${api}/graph_drafts?limit=50&before=${cursor}`), nextPage.click()]);
-  expect(request.method()).toBe('GET');
+  const [request] = await Promise.all([page.waitForRequest(matchesRpc('GraphService/ListDrafts', { limit: 50, before: cursor })), nextPage.click()]);
+  expect(request.method()).toBe('POST');
   await expect(titles).toHaveText([history.name]);
   await expect(page.getByText('Page 2', { exact: true })).toBeVisible();
   await expect(nextPage).toBeDisabled();
@@ -587,15 +592,14 @@ test('Search, sorting, and favorites apply to the current page', async ({ page }
 
 test('Draft rows open the selected workflow and keep New workflow available', async ({ page }) => {
   await mockGraphs(page);
-  const draftPath = `**${api}/graphs/${report.id}/draft`;
-  await page.route(draftPath, (route) => route.fulfill({ json: toDag(report) }));
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: report.id }, (route) => route.fulfill({ json: toDag(report) }));
   await page.goto(home);
 
   const [request] = await Promise.all([
-    page.waitForRequest(draftPath),
+    page.waitForRequest(matchesRpc('GraphService/ReadGraphDraft', { graph_id: report.id })),
     draftRow(page, report.name).getByRole('button', { name: 'Edit', exact: true }).click(),
   ]);
-  expect(request.method()).toBe('GET');
+  expect(request.method()).toBe('POST');
   await expect(page.getByRole('textbox', { name: 'Workflow name' })).toHaveValue(report.name);
   await expect(page.getByTestId('flow-canvas').getByText(report.nodes[0].name, { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Back to workflows' }).click();
@@ -635,18 +639,19 @@ test('Draft rows open the selected workflow and keep New workflow available', as
 
 test('Published lists each version and Edit starts a draft from the selected version', async ({ page }) => {
   await mockGraphs(page);
-  const ingestVersions = `**${api}/graphs?graph_id=${ingest.id}&limit=50`;
-  await page.route(ingestVersions, (route) => route.fulfill({ json: { items: [ingestVersion].map(toDag), next_cursor: null } }));
-  const draftPath = `**${api}/graphs/${cleanup.id}/draft`;
+  await mockRpc(page, 'GraphService/ListGraphs', { graph_id: ingest.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [ingestVersion].map(toDag), next_cursor: null } }));
   const existingDraft = { ...cleanup, name: 'Current cleanup draft' };
   const draftRequests: string[] = [];
-  await page.route(draftPath, (route) => {
-    const request = route.request();
-    draftRequests.push(request.method());
-    return route.fulfill({ json: request.method() === 'PUT' ? request.postDataJSON().graph : toDag(existingDraft) });
+  await mockRpc(page, 'GraphService/ReadGraphDraft', { graph_id: cleanup.id }, (route) => {
+    draftRequests.push('ReadGraphDraft');
+    return route.fulfill({ json: toDag(existingDraft) });
   });
-  const versionPath = `**${api}/graphs/${olderCleanup.id}?version=${olderCleanup.version}`;
-  await page.route(versionPath, (route) => route.fulfill({ json: toDag(olderCleanup) }));
+  await mockRpc(page, 'GraphService/WriteGraphDraft', { graph_id: cleanup.id }, (route) => {
+    draftRequests.push('WriteGraphDraft');
+    return route.fulfill({ json: rpcBody<{ graph: Dag }>(route.request()).graph });
+  });
+  const versionFields = { graph_id: olderCleanup.id, version: olderCleanup.version };
+  await mockRpc(page, 'GraphService/ReadGraph', versionFields, (route) => route.fulfill({ json: toDag(olderCleanup) }));
   await page.goto(home);
 
   await draftRow(page, ingest.name).getByRole('button', { name: 'Favorite workflow' }).click();
@@ -682,10 +687,10 @@ test('Published lists each version and Edit starts a draft from the selected ver
 
   const nextPage = page.getByRole('button', { name: 'Next page' });
   const [next] = await Promise.all([
-    page.waitForRequest(`**${api}/graphs?limit=50&before=${publishedCursor}`),
+    page.waitForRequest(matchesRpc('GraphService/ListGraphs', { limit: 50, before: publishedCursor, graph_id: undefined })),
     nextPage.click(),
   ]);
-  expect(next.method()).toBe('GET');
+  expect(rpcBody(next)).toEqual({ limit: 50, before: publishedCursor });
   await expect(publishedRow(page, firstCleanup)).toBeVisible();
   await expect(rows).toHaveCount(1);
   await expect(nextPage).toBeDisabled();
@@ -704,23 +709,22 @@ test('Published lists each version and Edit starts a draft from the selected ver
   await expect(olderCleanupRow.getByRole('cell', { name: '1 connection', exact: true })).toBeVisible();
 
   const [published] = await Promise.all([
-    page.waitForRequest(versionPath),
+    page.waitForRequest(matchesRpc('GraphService/ReadGraph', versionFields)),
     olderCleanupRow.getByRole('button', { name: 'Edit', exact: true }).click(),
   ]);
-  expect(published.method()).toBe('GET');
+  expect(rpcBody(published)).toEqual(versionFields);
   await expect(page.getByRole('textbox', { name: 'Workflow name' })).toHaveValue(olderCleanup.name);
   await expect(page.getByTestId('flow-canvas').getByText(olderCleanup.nodes[0].name, { exact: true })).toBeVisible();
   await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible();
   expect(draftRequests).toEqual([]);
 
   const [save] = await Promise.all([
-    page.waitForRequest(draftPath),
+    page.waitForRequest(matchesRpc('GraphService/WriteGraphDraft', { graph_id: cleanup.id })),
     page.getByRole('button', { name: 'Save draft' }).click(),
   ]);
-  expect(save.method()).toBe('PUT');
-  expect(save.postDataJSON()).toMatchObject({ graph: toDag(olderCleanup) });
+  expect(rpcBody(save)).toMatchObject({ graph_id: cleanup.id, graph: toDag(olderCleanup) });
   await expect(page.getByText('All changes saved', { exact: true })).toBeVisible();
-  expect(draftRequests).toEqual(['PUT']);
+  expect(draftRequests).toEqual(['WriteGraphDraft']);
   await page.getByRole('button', { name: 'Dismiss message' }).click();
   await page.getByRole('button', { name: 'Back to workflows' }).click();
   await expect(rows).toHaveCount(3);
@@ -755,13 +759,13 @@ test('Diff shows node and connection changes on the canvas and their before and 
     ...cleanup, node_count: 4, nodes: [inventory, afterPlan, review, archive],
     edges: [[load.id, plan.id], [load.id, review.id], [review.id, plan.id], [plan.id, archive.id]],
   };
-  const versions = `**${api}/graphs?graph_id=${cleanup.id}&limit=50`;
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: null } }));
-  await page.route(versions, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: publishedCursor } }));
-  await page.route(`${versions}&before=${publishedCursor}`, (route) => route.fulfill({ json: { items: [before].map(toDag), next_cursor: null } }));
-  const path = `**${api}/graphs/${after.id}/diff?from_version=${before.version}&version=${after.version}`;
+  const versions = { graph_id: cleanup.id, limit: 50 };
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 50, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { ...versions, before: undefined }, (route) => route.fulfill({ json: { items: [after].map(toDag), next_cursor: publishedCursor } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { ...versions, before: publishedCursor }, (route) => route.fulfill({ json: { items: [before].map(toDag), next_cursor: null } }));
+  const comparison = { graph_id: after.id, from_version: before.version, version: after.version, from_graph_id: undefined };
   const requests: string[] = [];
-  await page.route(path, (route) => {
+  await mockRpc(page, 'GraphService/CompareGraphs', comparison, (route) => {
     requests.push(route.request().method());
     return route.fulfill({ json: {
       before_node_names: Object.fromEntries(before.nodes.map(({ id, name }) => [id, name])),
@@ -863,7 +867,7 @@ test('Diff shows node and connection changes on the canvas and their before and 
     '—', 'Plan cleanup → Clean archive',
   ]);
   await expect(dialog.getByRole('table', { name: 'Workflow field changes' }).getByRole('cell')).toHaveText(['2', '4']);
-  expect(requests).toEqual(['GET']);
+  expect(requests).toEqual(['POST']);
   await dialog.getByRole('button', { name: 'Close dialog' }).click();
   await expect(dialog).toBeHidden();
 });
@@ -871,14 +875,14 @@ test('Diff shows node and connection changes on the canvas and their before and 
 test('Diff can compare another workflow and retry a failed comparison', async ({ page }) => {
   await mockGraphs(page);
   const base = { ...cleanup, id: ingestVersion.id, name: ingestVersion.name };
-  await page.route(`**${api}/graphs?limit=50`, (route) => route.fulfill({ json: { items: [cleanup, base].map(toDag), next_cursor: null } }));
-  await page.route(`**${api}/graphs?graph_id=${cleanup.id}&limit=50`, (route) => route.fulfill({ json: { items: [cleanup].map(toDag), next_cursor: null } }));
-  const path = `**${api}/graphs/${cleanup.id}/diff?from_version=${base.version}&version=${cleanup.version}&from_graph_id=${base.id}`;
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 50, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [cleanup, base].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListGraphs', { graph_id: cleanup.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [cleanup].map(toDag), next_cursor: null } }));
+  const comparison = { graph_id: cleanup.id, from_version: base.version, version: cleanup.version, from_graph_id: base.id };
   const names = Object.fromEntries(cleanup.nodes.map(({ id, name }) => [id, name]));
   let requests = 0;
-  await page.route(path, (route) => {
+  await mockRpc(page, 'GraphService/CompareGraphs', comparison, (route) => {
     requests += 1;
-    if (requests === 1) return route.fulfill({ status: 503, json: { error: 'Comparison unavailable' } });
+    if (requests === 1) return route.fulfill({ status: 503, json: { code: 'unavailable', message: 'Comparison unavailable' } });
     return route.fulfill({ json: {
       changes: [{ field: 'id', change: [base.id, cleanup.id] }, { field: 'name', change: [base.name, cleanup.name] }],
       before_node_names: names, after_node_names: names,
@@ -903,7 +907,7 @@ test('Diff can compare another workflow and retry a failed comparison', async ({
 test('Draft Runtime opens runs for its workflow without starting one', async ({ page }) => {
   await mockGraphs(page);
   const draft = { ...cleanup, version: 0 };
-  await page.route(`**${api}/graph_drafts?limit=50`, (route) => route.fulfill({ json: { items: [ingest, draft].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ListDrafts', { limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [ingest, draft].map(toDag), next_cursor: null } }));
   const run: Run = {
     id: 58,
     uuid: 'ac000001-0000-4000-8000-000000000000',
@@ -917,28 +921,28 @@ test('Draft Runtime opens runs for its workflow without starting one', async ({ 
   const earlierRun = { ...run, id: 39, uuid: 'ac000002-0000-4000-8000-000000000000', version: olderCleanup.version };
   const unrelated = { ...run, id: 62, uuid: 'ac000003-0000-4000-8000-000000000000', graph_id: ingest.id, version: ingest.version };
   const runCursor = 57;
-  const filtered = `**${api}/runs?graph_id=${cleanup.id}&limit=50`;
-  const filteredNext = `${filtered}&before=${runCursor}`;
-  await page.route(`**${api}/graphs/${cleanup.id}`, (route) => route.fulfill({ json: toDag(cleanup) }));
-  await page.route(`**${api}/graphs?limit=200`, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: null } }));
-  await page.route(filtered, (route) => route.fulfill({ json: { items: [run], next_cursor: runCursor } }));
-  await page.route(filteredNext, (route) => route.fulfill({ json: { items: [earlierRun], next_cursor: null } }));
-  await page.route(`**${api}/runs?limit=50`, (route) => route.fulfill({ json: { items: [unrelated, run, earlierRun], next_cursor: null } }));
+  const filtered = { graph_id: cleanup.id, limit: 50, before: undefined };
+  const filteredNext = { ...filtered, before: runCursor };
+  await mockRpc(page, 'GraphService/ReadGraph', { graph_id: cleanup.id, version: undefined }, (route) => route.fulfill({ json: toDag(cleanup) }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [cleanup, ingestVersion, olderCleanup].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'RunService/ListRuns', filtered, (route) => route.fulfill({ json: { items: [run], next_cursor: runCursor } }));
+  await mockRpc(page, 'RunService/ListRuns', filteredNext, (route) => route.fulfill({ json: { items: [earlierRun], next_cursor: null } }));
+  await mockRpc(page, 'RunService/ListRuns', { limit: 50, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [unrelated, run, earlierRun], next_cursor: null } }));
   const mutations: string[] = [];
   const unfiltered: string[] = [];
   page.on('request', (request) => {
     const url = new URL(request.url());
-    if (url.pathname.startsWith(`${api}/runs`) && request.method() !== 'GET') mutations.push(url.pathname);
-    if (url.pathname === `${api}/runs` && !url.searchParams.has('graph_id')) unfiltered.push(url.search);
+    if (/rayflow\.v1\.RunService\/(Start|Rerun|Resume|Upgrade)Run$/.test(url.pathname)) mutations.push(url.pathname);
+    if (matchesRpc('RunService/ListRuns', { graph_id: undefined })(request)) unfiltered.push(url.pathname);
   });
 
   const inspect = (entry: Run) => page.getByRole('button', { name: `Inspect run ${entry.uuid}`, exact: true });
   await page.goto(home);
   const [filteredRequest] = await Promise.all([
-    page.waitForRequest(filtered),
+    page.waitForRequest(matchesRpc('RunService/ListRuns', filtered)),
     draftRow(page, draft.name).getByRole('button', { name: 'Runtime', exact: true }).click(),
   ]);
-  expect(filteredRequest.method()).toBe('GET');
+  expect(rpcBody(filteredRequest)).toEqual({ graph_id: cleanup.id, limit: 50 });
   await expect(page).toHaveURL(/#\/runtime$/);
   await expect(page.getByRole('heading', { name: 'Runtime', exact: true })).toBeVisible();
   await expect(page.getByTitle(`${cleanup.name} · ${cleanup.id}`, { exact: true })).toBeVisible();
@@ -946,7 +950,7 @@ test('Draft Runtime opens runs for its workflow without starting one', async ({ 
   await expect(inspect(unrelated)).toHaveCount(0);
 
   await Promise.all([
-    page.waitForRequest(filteredNext),
+    page.waitForRequest(matchesRpc('RunService/ListRuns', filteredNext)),
     page.getByRole('button', { name: 'Next page' }).click(),
   ]);
   await expect(inspect(earlierRun)).toBeVisible();

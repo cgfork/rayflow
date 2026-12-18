@@ -1,3 +1,7 @@
+#[path = "support/connect.rs"]
+mod connect;
+#[path = "support/resource_request.rs"]
+mod resource_request;
 mod support;
 
 use std::time::Duration;
@@ -8,11 +12,18 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
+use buffa::Message;
 use catalog::{
     CatalogOptionalData, CatalogSystem, FileInput, FileSystem, PresignOperation, PresignedUrl,
     directory::{DIRECTORY_FORMAT, DIRECTORY_MANIFEST},
 };
-use rayflow_api::agent::GpuDevice;
+use rayflow_api::connect::{
+    from_domain, to_domain,
+    v1::{
+        self, ReadGraphDraftRequest, ReadGraphDraftResponse, WriteGraphDraftRequest,
+        WriteGraphDraftResponse,
+    },
+};
 use rayflow_core::{
     execution::{
         Command,
@@ -24,72 +35,22 @@ use rayflow_core::{
         domain::{dag::DAG, node::Node, settings::NodeSettings},
     },
     scheduler::{
-        db::{Instance, Job, NodeConfig, Status},
+        db::{GpuDevice, Instance, Job, NodeConfig, Status},
         domain::Job as AgentJob,
     },
 };
+use resource_request::request;
 use serde_json::{Value, json};
-use server::{App, Config, api::PollJobsResponse, config::StorageConfig, router};
+use server::{App, Config, config::StorageConfig, router};
 use tower::ServiceExt;
 use uuid::Uuid;
-
-async fn request(
-    app: &Router,
-    method: Method,
-    path: &str,
-    body: Value,
-    expected: StatusCode,
-) -> Value {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method.clone())
-                .uri(format!("/api/v1{path}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    if method == Method::GET && path.contains("/node-runs/") && path.contains("/artifacts/") {
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    }
-    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    assert_eq!(
-        status,
-        expected,
-        "{method} {path} response: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    if bytes.is_empty() {
-        return Value::Null;
-    }
-    serde_json::from_slice(&bytes).unwrap()
-}
 
 async fn post(app: &Router, path: &str, body: Value, expected: StatusCode) -> Value {
     request(app, Method::POST, path, body, expected).await
 }
 
 async fn poll(app: &Router, agent_id: Uuid) -> Vec<AgentJob> {
-    let response: PollJobsResponse = serde_json::from_value(
-        post(
-            app,
-            "/jobs/poll",
-            json!({
-                "agent_id": agent_id,
-                "batch": 8,
-                "resources": {"cpu_cores": 8, "memory_bytes": 2147483648_u64},
-                "wait_ms": 0
-            }),
-            StatusCode::OK,
-        )
-        .await,
-    )
-    .unwrap();
-    response.jobs
+    poll_gpu(app, agent_id, &[], &[], 8).await
 }
 
 async fn poll_one(app: &Router, agent_id: Uuid, node_id: Uuid) -> AgentJob {
@@ -179,6 +140,122 @@ fn workflow() -> DAG {
         nodes,
         ..DAG::default()
     }
+}
+
+#[tokio::test]
+async fn binary_connect_round_trips_integers_at_full_precision() {
+    support::with_test_database(|db| async move {
+        let app = router(App::new(db.clone(), Config::default(), db));
+        let mut graph = workflow();
+        let graph_id = graph.id;
+        let counter = u64::MAX - 2;
+        graph.nodes[0].settings.config["counter"] = json!(counter);
+
+        let write: WriteGraphDraftRequest =
+            from_domain(&json!({"graph_id": graph_id, "graph": graph})).unwrap();
+        let written: WriteGraphDraftResponse =
+            protobuf(&app, "GraphService/WriteGraphDraft", &write).await;
+        let read = ReadGraphDraftRequest {
+            graph_id: graph_id.to_string(),
+            ..Default::default()
+        };
+        let found: ReadGraphDraftResponse =
+            protobuf(&app, "GraphService/ReadGraphDraft", &read).await;
+        let written: DAG = to_domain(&written).unwrap();
+        let found: DAG = to_domain(&found).unwrap();
+        assert_eq!(found.id, graph_id);
+        assert_eq!(found, written);
+        assert_eq!(found.nodes[0].settings.config["counter"].as_u64(), Some(counter));
+
+        let request = connect::request("GraphService/ReadGraphDraft")
+            .body(Body::from(json!({"graphId": graph_id}).to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let output: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(output["graph"]["id"], json!(graph_id));
+        assert_eq!(
+            output["graph"]["nodes"][0]["settings"]["config"]["object"]["fields"]["counter"]
+                ["unsignedInteger"],
+            counter.to_string(),
+        );
+    })
+    .await;
+}
+
+async fn protobuf<T: Message>(app: &Router, procedure: &str, message: &impl Message) -> T {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/v1/rayflow.v1.{procedure}"))
+                .header(header::CONTENT_TYPE, "application/proto")
+                .header("connect-protocol-version", "1")
+                .body(Body::from(message.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
+    assert_eq!(
+        parts.status,
+        StatusCode::OK,
+        "{procedure}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(parts.headers[header::CONTENT_TYPE], "application/proto");
+    T::decode_from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn connect_applies_protocol_version_and_deadline() {
+    support::with_test_database(|db| async move {
+        let app = router(App::new(db.clone(), Config::default(), db));
+        let (_, error) = connect::call(
+            &app,
+            Request::post("/api/v1/rayflow.v1.GraphService/ListGraphs")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("connect-protocol-version", "2")
+                .body(Body::from("{}"))
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(error["code"], "invalid_argument");
+
+        let (_, error) = connect::call(
+            &app,
+            connect::request("JobService/PollJobs")
+                .header("connect-timeout-ms", "20")
+                .body(Body::from(
+                    json!({
+                        "agentId": Uuid::new_v4(),
+                        "batch": 1,
+                        "resources": {"cpuCores": 1, "memoryBytes": "4096"},
+                        "waitMs": "500",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            StatusCode::GATEWAY_TIMEOUT,
+        )
+        .await;
+        assert_eq!(error["code"], "deadline_exceeded");
+
+        for (path, expected) in [
+            ("/api/v1/graphs", StatusCode::NOT_FOUND),
+            ("/api/v1/health", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    })
+    .await;
 }
 
 async fn commit_artifact(
@@ -276,7 +353,7 @@ async fn run_workflow(mut db: toasty::Db) {
         &app,
         &format!("/graphs/{graph_id}/publish"),
         json!({"actor": "workflow-test"}),
-        StatusCode::CREATED,
+        StatusCode::OK,
     )
     .await;
     let version = published["version"].as_u64().unwrap();
@@ -312,7 +389,7 @@ async fn run_workflow(mut db: toasty::Db) {
         &app,
         "/runs/start",
         json!({"data_id": data_id, "graph_id": graph_id, "annotations": annotations}),
-        StatusCode::ACCEPTED,
+        StatusCode::OK,
     )
     .await;
     let command_id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
@@ -362,14 +439,8 @@ async fn run_workflow(mut db: toasty::Db) {
     );
 
     let yield_body = json!({"job_id": initial.id, "agent_id": owner});
-    post(
-        &app,
-        "/job/yield",
-        yield_body.clone(),
-        StatusCode::NO_CONTENT,
-    )
-    .await;
-    post(&app, "/job/yield", yield_body, StatusCode::NO_CONTENT).await;
+    post(&app, "/job/yield", yield_body.clone(), StatusCode::OK).await;
+    post(&app, "/job/yield", yield_body, StatusCode::OK).await;
     assert_eq!(pilot.step().await.unwrap().events, 1);
     let nodes = read_nodes(&app, initial_node.run_id).await;
     assert_eq!(nodes.len(), 1);
@@ -395,7 +466,7 @@ async fn run_workflow(mut db: toasty::Db) {
         &app,
         "/runs/resume",
         json!({"data_id": data_id, "graph_id": graph_id, "node": producer}),
-        StatusCode::ACCEPTED,
+        StatusCode::OK,
     )
     .await;
     assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -455,7 +526,7 @@ async fn run_workflow(mut db: toasty::Db) {
         &app,
         "/job/succeed",
         json!({"job_id": resumed.id, "agent_id": owner}),
-        StatusCode::NO_CONTENT,
+        StatusCode::OK,
     )
     .await;
     let step = pilot.step().await.unwrap();
@@ -517,7 +588,7 @@ async fn run_workflow(mut db: toasty::Db) {
         &app,
         "/job/fail",
         json!({"job_id": downstream.id, "agent_id": owner}),
-        StatusCode::NO_CONTENT,
+        StatusCode::OK,
     )
     .await;
     assert_eq!(pilot.step().await.unwrap().events, 1);
@@ -589,7 +660,7 @@ async fn start_gpu_workflows(db: &toasty::Db, modes: &[&str]) -> Router {
         &app,
         &format!("/graphs/{graph_id}/publish"),
         json!({}),
-        StatusCode::CREATED,
+        StatusCode::OK,
     )
     .await;
     for mode in modes {
@@ -597,7 +668,7 @@ async fn start_gpu_workflows(db: &toasty::Db, modes: &[&str]) -> Router {
             &app,
             "/runs/start",
             json!({"data_id": Uuid::new_v4(), "graph_id": graph_id, "annotations": {"mode": mode}}),
-            StatusCode::ACCEPTED,
+            StatusCode::OK,
         )
         .await;
     }
@@ -610,25 +681,39 @@ async fn poll_gpu(
     agent_id: Uuid,
     devices: &[GpuDevice],
     active_jobs: &[Uuid],
-    batch: usize,
-) -> PollJobsResponse {
-    serde_json::from_value(
-        post(
-            app,
-            "/jobs/poll",
-            json!({
-                "agent_id": agent_id,
-                "batch": batch,
-                "resources": {"cpu_cores": 8, "memory_bytes": 2147483648_u64},
-                "gpu_devices": devices,
-                "active_jobs": active_jobs,
-                "wait_ms": 0
-            }),
-            StatusCode::OK,
-        )
-        .await,
+    batch: u32,
+) -> Vec<AgentJob> {
+    let response: v1::PollJobsResponse = protobuf(
+        app,
+        "JobService/PollJobs",
+        &v1::PollJobsRequest {
+            agent_id: agent_id.to_string(),
+            batch,
+            resources: v1::ResourceCapacity {
+                cpu_cores: 8,
+                memory_bytes: 2147483648,
+                ..Default::default()
+            }
+            .into(),
+            gpu_devices: devices
+                .iter()
+                .map(|device| v1::GpuDevice {
+                    cdi_device: device.cdi_device.clone(),
+                    memory_bytes: device.memory_bytes,
+                    ..Default::default()
+                })
+                .collect(),
+            active_jobs: active_jobs.iter().map(Uuid::to_string).collect(),
+            wait_ms: Some(0),
+            ..Default::default()
+        },
     )
-    .unwrap()
+    .await;
+    response
+        .jobs
+        .iter()
+        .map(|job| to_domain(job).unwrap())
+        .collect()
 }
 
 fn gpu_device(cdi_device: &str, memory_bytes: u64) -> GpuDevice {
@@ -647,18 +732,56 @@ async fn gpu_device_budgets_are_individual_and_inventory_is_reported() {
             gpu_device(GPU_0_CDI, GPU_MEMORY_BYTES / 2),
             gpu_device(GPU_1_CDI, GPU_MEMORY_BYTES / 2),
         ];
-        assert!(
-            poll_gpu(&app, agent_id, &devices, &[], 8)
-                .await
-                .jobs
-                .is_empty()
-        );
+        assert!(poll_gpu(&app, agent_id, &devices, &[], 8).await.is_empty());
         let inventory = Instance::filter_by_uuid(agent_id)
             .get(&mut db)
             .await
             .unwrap();
         assert_eq!(inventory.gpu_memory_bytes, GPU_MEMORY_BYTES);
         assert_eq!(inventory.gpu_devices.unwrap().0, devices);
+
+        let offline_id = Uuid::new_v4();
+        assert!(
+            poll_gpu(&app, offline_id, &devices, &[], 8)
+                .await
+                .is_empty()
+        );
+        Instance::filter_by_uuid(offline_id)
+            .update()
+            .online_until(jiff::Timestamp::UNIX_EPOCH)
+            .exec(&mut db)
+            .await
+            .unwrap();
+
+        let mut before = None;
+        for (id, online) in [(offline_id, false), (agent_id, true)] {
+            let response: v1::ListAgentsResponse = protobuf(
+                &app,
+                "AgentService/ListAgents",
+                &v1::ListAgentsRequest {
+                    before,
+                    limit: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(response.items.len(), 1);
+            assert_eq!(response.items[0].uuid, id.to_string());
+            assert_eq!(response.items[0].online, online);
+            assert_eq!(response.next_cursor.is_some(), !online);
+            before = response.next_cursor;
+        }
+        let online: v1::ListAgentsResponse = protobuf(
+            &app,
+            "AgentService/ListAgents",
+            &v1::ListAgentsRequest {
+                online: Some(true),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(online.items.len(), 1);
+        assert_eq!(online.items[0].uuid, agent_id.to_string());
     })
     .await;
 }
@@ -686,15 +809,15 @@ async fn gpu_jobs_respect_the_batch_limit_and_redeliver_on_the_assigned_device()
             gpu_device(GPU_1_CDI, GPU_MEMORY_BYTES),
         ];
         let mut response = poll_gpu(&app, agent_id, &devices, &[], 1).await;
-        assert_eq!(response.jobs.len(), 1);
-        let first = response.jobs.pop().unwrap();
+        assert_eq!(response.len(), 1);
+        let first = response.pop().unwrap();
         assert_eq!(first.id, newest.uuid);
         assert_eq!(first.priority, 10);
         assert_eq!(first.required_gpu_memory_bytes, GPU_MEMORY_BYTES);
         assert_eq!(first.assigned_gpu_cde_device.as_deref(), Some(GPU_0_CDI));
         let mut response = poll_gpu(&app, agent_id, &devices, &[first.id], 8).await;
-        assert_eq!(response.jobs.len(), 1);
-        let second = response.jobs.pop().unwrap();
+        assert_eq!(response.len(), 1);
+        let second = response.pop().unwrap();
         assert_eq!(second.assigned_gpu_cde_device.as_deref(), Some(GPU_1_CDI));
         assert_eq!(
             Job::filter(Job::fields().status().eq(Status::Scheduled))
@@ -706,10 +829,10 @@ async fn gpu_jobs_respect_the_batch_limit_and_redeliver_on_the_assigned_device()
         );
 
         let response = poll_gpu(&app, agent_id, &devices, &[second.id], 8).await;
-        assert_eq!(response.jobs.len(), 1);
-        assert_eq!(response.jobs[0].id, first.id);
+        assert_eq!(response.len(), 1);
+        assert_eq!(response[0].id, first.id);
         assert_eq!(
-            response.jobs[0].assigned_gpu_cde_device,
+            response[0].assigned_gpu_cde_device,
             first.assigned_gpu_cde_device
         );
         assert_eq!(
@@ -728,19 +851,16 @@ async fn scalar_gpu_memory_does_not_create_device_capacity() {
     support::with_test_database(|mut db| async move {
         let app = start_gpu_workflows(&db, &["gpu"]).await;
         let agent_id = Uuid::new_v4();
-        let response: PollJobsResponse = serde_json::from_value(
-            post(
-                &app,
-                "/jobs/poll",
-                json!({"agent_id": agent_id, "batch": 1, "resources": {
+        let response = post(
+            &app,
+            "/jobs/poll",
+            json!({"agent_id": agent_id, "batch": 1, "resources": {
                 "cpu_cores": 8, "memory_bytes": 2147483648_u64, "gpu_memory_bytes": GPU_MEMORY_BYTES
             }, "wait_ms": 0}),
-                StatusCode::OK,
-            )
-            .await,
+            StatusCode::OK,
         )
-        .unwrap();
-        assert!(response.jobs.is_empty());
+        .await;
+        assert!(response["jobs"].as_array().unwrap().is_empty());
         let inventory = Instance::filter_by_uuid(agent_id)
             .get(&mut db)
             .await
@@ -803,7 +923,7 @@ async fn job_config_matching_and_fallback_use_the_node_run_version() {
                 &app,
                 &format!("/graphs/{graph_id}/publish"),
                 json!({}),
-                StatusCode::CREATED,
+                StatusCode::OK,
             )
             .await;
             assert_eq!(published["version"], version);
@@ -822,7 +942,7 @@ async fn job_config_matching_and_fallback_use_the_node_run_version() {
                     &app,
                     "/runs/start",
                     json!({"data_id": Uuid::new_v4(), "graph_id": graph_id, "annotations": annotations}),
-                    StatusCode::ACCEPTED,
+                    StatusCode::OK,
                 )
                 .await;
                 assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -860,12 +980,12 @@ async fn upgrade_restarts_a_shared_node_after_a_settings_only_publish() {
             StatusCode::OK,
         )
         .await;
-        post(&app, &publish, json!({}), StatusCode::CREATED).await;
+        post(&app, &publish, json!({}), StatusCode::OK).await;
         post(
             &app,
             "/runs/start",
             json!({"data_id": data_id, "graph_id": graph_id}),
-            StatusCode::ACCEPTED,
+            StatusCode::OK,
         )
         .await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -875,7 +995,7 @@ async fn upgrade_restarts_a_shared_node_after_a_settings_only_publish() {
             &app,
             "/job/fail",
             json!({"job_id": original.id, "agent_id": owner}),
-            StatusCode::NO_CONTENT,
+            StatusCode::OK,
         )
         .await;
         assert_eq!(pilot.step().await.unwrap().events, 1);
@@ -889,7 +1009,7 @@ async fn upgrade_restarts_a_shared_node_after_a_settings_only_publish() {
             StatusCode::OK,
         )
         .await;
-        post(&app, &publish, json!({}), StatusCode::CREATED).await;
+        post(&app, &publish, json!({}), StatusCode::OK).await;
         let shared = request(
             &app,
             Method::GET,
@@ -904,7 +1024,7 @@ async fn upgrade_restarts_a_shared_node_after_a_settings_only_publish() {
             &app,
             "/runs/upgrade",
             json!({"data_id": data_id, "graph_id": graph_id, "version": 2, "node": node_id}),
-            StatusCode::ACCEPTED,
+            StatusCode::OK,
         )
         .await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -965,10 +1085,10 @@ async fn invalid_node_overrides_leave_the_graph_unpublished() {
             )
             .await;
             assert_eq!(error["error_code"], "RAYFLOW_INVALID_GRAPH");
-            assert!(error["error"].as_str().unwrap().contains(name));
+            assert!(error["message"].as_str().unwrap().contains(name));
             if name == "nonboolean" {
                 assert!(
-                    error["error"]
+                    error["message"]
                         .as_str()
                         .unwrap()
                         .contains("must return a boolean")
@@ -1014,14 +1134,14 @@ async fn start_rejects_missing_and_attached_config_ids() {
             &app,
             &format!("/graphs/{graph_id}/publish"),
             json!({}),
-            StatusCode::CREATED,
+            StatusCode::OK,
         )
         .await;
         post(
             &app,
             "/runs/start",
             json!({"data_id": Uuid::new_v4(), "graph_id": graph_id, "annotations": {}}),
-            StatusCode::ACCEPTED,
+            StatusCode::OK,
         )
         .await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -1097,11 +1217,11 @@ async fn job_result_upload_survives_expiry_and_preserves_catalog_ownership() {
         ).await;
         post(
             &app, &format!("/graphs/{graph_id}/publish"),
-            json!({"actor": "workflow-test"}), StatusCode::CREATED,
+            json!({"actor": "workflow-test"}), StatusCode::OK,
         ).await;
         post(
             &app, "/runs/start",
-            json!({"data_id": Uuid::new_v4(), "graph_id": graph_id}), StatusCode::ACCEPTED,
+            json!({"data_id": Uuid::new_v4(), "graph_id": graph_id}), StatusCode::OK,
         ).await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
 
@@ -1232,10 +1352,14 @@ async fn job_result_upload_survives_expiry_and_preserves_catalog_ownership() {
         let invalid = json!({
             "job_id": job.uuid, "agent_id": owner, "filename": "../usage.json", "size": 21,
         });
-        let response = app.clone().oneshot(Request::post("/api/v1/job/result/prepare")
-            .header("content-type", "application/json")
-            .body(Body::from(invalid.to_string())).unwrap()).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let (_, error) = connect::call(
+            &app,
+            connect::request("JobService/PrepareJobArtifact")
+                .body(connect::body("JobService/PrepareJobArtifact", invalid))
+                .unwrap(),
+            StatusCode::BAD_REQUEST,
+        ).await;
+        assert_eq!(error["code"], "invalid_argument");
         let files = catalog::model::File::filter_by_node_run_id(node.uuid)
             .exec(&mut db)
             .await
@@ -1246,7 +1370,7 @@ async fn job_result_upload_survives_expiry_and_preserves_catalog_ownership() {
 
         post(
             &app, "/runs/start",
-            json!({"data_id": Uuid::new_v4(), "graph_id": graph_id}), StatusCode::ACCEPTED,
+            json!({"data_id": Uuid::new_v4(), "graph_id": graph_id}), StatusCode::OK,
         ).await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
         let legacy = Job::filter(Job::fields().status().eq(Status::Scheduled))
@@ -1301,7 +1425,7 @@ async fn core_graph_responses_and_persisted_audit_fields() {
         )
         .await;
         assert_eq!(created["id"], graph["id"]);
-        assert_eq!(created["nodes"], graph["nodes"]);
+        assert_eq!(graph_nodes(&created), graph_nodes(&graph));
         assert_eq!(created["edges"], graph["edges"]);
         let draft_row = GraphDraftRecord::filter_by_uuid(graph_id)
             .first()
@@ -1309,7 +1433,7 @@ async fn core_graph_responses_and_persisted_audit_fields() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(draft_row.graph.0["nodes"], created["nodes"]);
+        assert_eq!(graph_nodes(&draft_row.graph.0), graph_nodes(&created));
         let created_at = draft_row.created_at;
         assert!(created_at > jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(draft_row.updated_at, created_at);
@@ -1348,7 +1472,7 @@ async fn core_graph_responses_and_persisted_audit_fields() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(draft_row.graph.0["nodes"], updated["nodes"]);
+        assert_eq!(graph_nodes(&draft_row.graph.0), graph_nodes(&updated));
         let updated_at = draft_row.updated_at;
         assert!(updated_at >= created_at);
         assert_eq!(draft_row.created_at, created_at);
@@ -1369,13 +1493,14 @@ async fn core_graph_responses_and_persisted_audit_fields() {
             StatusCode::OK,
         )
         .await;
-        assert_eq!(drafts, json!({"items": [draft], "next_cursor": null}));
+        assert_eq!(drafts["items"], json!([draft]));
+        assert!(drafts.get("next_cursor").is_none());
 
         let published = post(
             &app,
             &format!("/graphs/{graph_id}/publish"),
             json!({"actor": "carol"}),
-            StatusCode::CREATED,
+            StatusCode::OK,
         )
         .await;
         let graph_row = GraphRecord::filter_by_uuid(graph_id)
@@ -1384,7 +1509,7 @@ async fn core_graph_responses_and_persisted_audit_fields() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(graph_row.graph.0["nodes"], published["nodes"]);
+        assert_eq!(graph_nodes(&graph_row.graph.0), graph_nodes(&published));
         assert!(graph_row.created_at >= updated_at);
         assert_eq!(graph_row.updated_at, graph_row.created_at);
         assert_eq!(graph_row.created_by, "carol");
@@ -1421,9 +1546,14 @@ async fn core_graph_responses_and_persisted_audit_fields() {
             StatusCode::OK,
         )
         .await;
-        assert_eq!(graphs, json!({"items": [read], "next_cursor": null}));
+        assert_eq!(graphs["items"], json!([read]));
+        assert!(graphs.get("next_cursor").is_none());
     })
     .await;
+}
+
+fn graph_nodes(graph: &Value) -> Vec<Node> {
+    serde_json::from_value(graph["nodes"].clone()).unwrap()
 }
 
 #[tokio::test]
@@ -1464,7 +1594,7 @@ async fn graph_diff_compares_exact_published_versions() {
                 &app,
                 &format!("/graphs/{id}/publish"),
                 json!({}),
-                StatusCode::CREATED,
+                StatusCode::OK,
             )
             .await;
             assert_eq!(published["version"], version);

@@ -31,7 +31,9 @@ axum = "0.8"
 fastrand = "2"
 futures-util = "0.3"
 bollard = "0.21"
+buffa = { version = "0.9", features = ["json"] }
 config = { version = "0.15", default-features = false, features = ["toml", "yaml"] }
+connectrpc = { version = "0.10", default-features = false, features = ["json"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 toasty = { version = "0.12", features = ["mysql", "serde", "jiff"] }
@@ -48,3 +50,4 @@ tokio = { version = "1.53", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 prometheus-client = "0.25"
+prost = "0.14"

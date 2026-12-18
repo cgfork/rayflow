@@ -2,8 +2,46 @@
 
 pub mod graph;
 
-use rayflow_api::agent::GpuDevice;
+use rayflow_core::scheduler::db::GpuDevice;
 use std::collections::HashSet;
+
+/// Total host capacity available to an agent, including its active claims.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResourceCapacity {
+    pub cpu_cores: u32,
+    pub memory_bytes: u64,
+}
+
+/// Archive files produced by the agent for a job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum JobArtifactName {
+    #[default]
+    #[serde(rename = "result.json")]
+    Result,
+    #[serde(rename = "usage.json")]
+    Usage,
+}
+
+impl JobArtifactName {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Result => "result.json",
+            Self::Usage => "usage.json",
+        }
+    }
+}
+
+impl std::str::FromStr for JobArtifactName {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "result.json" => Ok(Self::Result),
+            "usage.json" => Ok(Self::Usage),
+            _ => Err("expected result.json or usage.json"),
+        }
+    }
+}
 
 /// Validates the advertised inventory and returns its total GPU memory budget.
 pub fn validate_gpu_devices(devices: &[GpuDevice]) -> Result<u64, &'static str> {

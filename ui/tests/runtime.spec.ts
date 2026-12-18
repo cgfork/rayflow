@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { matchesRpc, mockRpc, rpcBody } from './rpc';
 import { encodeRunView } from './graphFixtures';
 import { toDag } from '../src/graphApi';
 import { readFile } from 'node:fs/promises';
@@ -16,7 +17,7 @@ const run: Run = {
   created_at: timestamp,
   updated_at: timestamp,
 };
-const detailPath = `/api/v1/runs/${run.uuid}`;
+const inspectFields = { run_id: run.uuid };
 
 function graphNode(id: string, name: string): GraphNode {
   return {
@@ -46,12 +47,12 @@ const prepareResult = { ...prepare, outputs: [{ file_name: 'prepared.json', kind
 const view: RunView = { run, graph, node_runs: [[succeeded, prepareResult], [pending, process]] };
 
 async function mockRuntime(page: Page) {
-  await page.route('**/api/v1/auth/providers', (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
+  await mockRpc(page, 'AuthService/GetProviders', {}, (route) => route.fulfill({ json: { enabled: false, providers: [] } }));
   await page.route('**/api/v1/health', (route) => route.fulfill({ body: 'ok' }));
-  await page.route('**/api/v1/graphs?limit=200', (route) => route.fulfill({ json: { items: [graph].map(toDag), next_cursor: null } }));
-  await page.route(`**/api/v1/graphs/${graph.id}`, (route) => route.fulfill({ json: toDag(graph) }));
-  await page.route(`**/api/v1/runs?graph_id=${graph.id}&limit=50`, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
-  await page.route('**/api/v1/runs/*/node-runs/*/artifacts/*', (route) => route.fulfill({ json: null }));
+  await mockRpc(page, 'GraphService/ListGraphs', { limit: 200, before: undefined, graph_id: undefined }, (route) => route.fulfill({ json: { items: [graph].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/ReadGraph', { graph_id: graph.id, version: undefined }, (route) => route.fulfill({ json: toDag(graph) }));
+  await mockRpc(page, 'RunService/ListRuns', { graph_id: graph.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [run], next_cursor: null } }));
+  await mockRpc(page, 'RunService/PresignJobArtifact', {}, (route) => route.fulfill({ json: null }));
 }
 
 async function selectWorkflow(page: Page) {
@@ -68,12 +69,12 @@ function inspectRun(page: Page) {
 
 test('Node State loads result and usage on selection, manual refresh, and retry', async ({ page }) => {
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => route.fulfill({ json: encodeRunView(view) }));
   const storageOrigin = 'https://rayflow-archives.example.invalid';
   const makeArchive = (nodeRun: NodeRun, filename: string, body: object) => {
     const key = `/jobs/${nodeRun.uuid}/${filename}`;
     return {
-      path: `${detailPath}/node-runs/${nodeRun.uuid}/artifacts/${filename}`,
+      fields: { run_id: run.uuid, node_run_id: nodeRun.uuid, filename },
       signed: {
         url: `${storageOrigin}${key}?X-Amz-Security-Token=fixture%2Btoken%3D&X-Amz-Signature=0123456789abcdef`,
         operation: 'download', headers: {}, expires_at: '2030-01-01T00:00:00Z',
@@ -96,7 +97,7 @@ test('Node State loads result and usage on selection, manual refresh, and retry'
   let resultRequests = 0;
   let usageRequests = 0;
   for (const archive of archives) {
-    await page.route(`**${archive.path}`, (route) => {
+    await mockRpc(page, 'RunService/PresignJobArtifact', archive.fields, (route) => {
       if (archive === result) resultRequests += 1;
       if (archive === usage) usageRequests += 1;
       return route.fulfill({ json: archive === usage && !usageReady ? null : archive.signed });
@@ -168,7 +169,7 @@ test('Node State matches the Execution Graph height on desktop and the panel lea
   const margin = 8;
   await page.setViewportSize({ width: 1440, height: 1400 });
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => route.fulfill({ json: encodeRunView(view) }));
   await selectWorkflow(page);
   await inspectRun(page).click();
 
@@ -205,17 +206,18 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
   let response: RunView = view;
   let fail = false;
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => fail
-    ? route.fulfill({ status: 500, json: { error: 'Unable to load run' } })
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => fail
+    ? route.fulfill({ status: 500, json: { code: 'internal', message: 'Unable to load run' } })
     : route.fulfill({ json: encodeRunView(response) }));
   await page.addInitScript((path) => {
     const originalFetch = window.fetch.bind(window);
     window.runDetailSignals = [];
     window.fetch = (input, init) => {
-      if (input === path) window.runDetailSignals.push(init?.signal ?? null);
+      const url = new URL(input instanceof Request ? input.url : input, window.location.href);
+      if (url.pathname === path) window.runDetailSignals.push(init?.signal ?? null);
       return originalFetch(input, init);
     };
-  }, detailPath);
+  }, '/api/v1/rayflow.v1.RunService/InspectRun');
   const signals = () => page.evaluate(() => window.runDetailSignals.map((signal) => signal?.aborted));
   await page.clock.install();
   await selectWorkflow(page);
@@ -226,7 +228,7 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
   await expect(page.getByRole('heading', { name: graph.name })).toBeVisible();
   await expect(page.getByTitle(run.uuid, { exact: true })).toHaveText(`RUN ${run.uuid.slice(0, 6)}`);
   await expect(page.getByTitle(run.data_id, { exact: true })).toHaveText(run.data_id.slice(0, 6));
-  expect(await signals()).toEqual([false]);
+  expect(await signals()).toEqual([true]);
   await expect(page.getByText('Revision 3', { exact: true })).toBeVisible();
   const canvas = page.getByTestId('flow-canvas');
   await expect(canvas.getByText('Succeeded', { exact: true })).toBeVisible();
@@ -236,11 +238,11 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
   response = running;
   await page.clock.fastForward(20_000);
   await expect(canvas.getByText('Pending', { exact: true })).toBeVisible();
-  expect(await signals()).toEqual([false]);
+  expect(await signals()).toEqual([true]);
   const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
   await refresh.click();
   await expect(canvas.getByText('Running', { exact: true })).toBeVisible();
-  expect(await signals()).toEqual([true, false]);
+  expect(await signals()).toEqual([true, true]);
 
   fail = true;
   await refresh.click();
@@ -263,13 +265,15 @@ test('Inspect loads the execution graph once and updates it on manual refresh', 
 
 test('Runtime shows node run ports and offers eligible node commands', async ({ page }) => {
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
-  await page.route('**/api/v1/runs/{rerun,resume,upgrade}', (route) => route.fulfill({ status: 202, json: { id: 1 } }));
-  await page.route(`**/api/v1/graphs?graph_id=${graph.id}&limit=50`, (route) => route.fulfill({ json: { items: [{ ...graph, version: 3 }, graph].map(toDag), next_cursor: null } }));
-  await page.route(`**/api/v1/graphs/${graph.id}/shared-nodes?from_version=2&version=3`, (route) => route.fulfill({ json: [prepare.id, process.id] }));
-  const submit = async (path: string, button: Locator) => {
-    const [request] = await Promise.all([page.waitForRequest(`**/api/v1${path}`), button.click()]);
-    return request.postDataJSON();
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => route.fulfill({ json: encodeRunView(view) }));
+  for (const procedure of ['RunService/RerunRun', 'RunService/ResumeRun', 'RunService/UpgradeRun']) {
+    await mockRpc(page, procedure, {}, (route) => route.fulfill({ json: { id: 'command-id' } }));
+  }
+  await mockRpc(page, 'GraphService/ListGraphs', { graph_id: graph.id, limit: 50, before: undefined }, (route) => route.fulfill({ json: { items: [{ ...graph, version: 3 }, graph].map(toDag), next_cursor: null } }));
+  await mockRpc(page, 'GraphService/SharedGraphNodes', { graph_id: graph.id, from_version: 2, version: 3 }, (route) => route.fulfill({ json: [prepare.id, process.id] }));
+  const submit = async (procedure: string, button: Locator) => {
+    const [request] = await Promise.all([page.waitForRequest(matchesRpc(procedure)), button.click()]);
+    return rpcBody(request);
   };
   const command = { graph_id: run.graph_id, data_id: run.data_id };
   const canvas = page.getByTestId('flow-canvas');
@@ -298,21 +302,21 @@ test('Runtime shows node run ports and offers eligible node commands', async ({ 
   await rerunNode.click();
   const rerun = page.getByRole('dialog', { name: 'Rerun workflow' });
   await expect(rerun.getByLabel('Start from node')).toHaveValue(prepare.id);
-  expect(await submit('/runs/rerun', rerun.getByRole('button', { name: 'Confirm command' }))).toEqual({ ...command, node: prepare.id });
+  expect(await submit('RunService/RerunRun', rerun.getByRole('button', { name: 'Confirm command' }))).toEqual({ ...command, node: prepare.id });
   await expect(rerun).toBeHidden();
 
   await canvas.getByText(process.name, { exact: true }).click();
   await expect(rerunNode).toBeDisabled();
   await resumeNode.click();
   const resume = page.getByRole('dialog', { name: `Resume ${process.name}?` });
-  expect(await submit('/runs/resume', resume.getByRole('button', { name: 'Confirm command' }))).toEqual({ ...command, node: process.id });
+  expect(await submit('RunService/ResumeRun', resume.getByRole('button', { name: 'Confirm command' }))).toEqual({ ...command, node: process.id });
   await expect(resume).toBeHidden();
 
   await page.getByRole('button', { name: 'Upgrade', exact: true }).click();
   const upgrade = page.getByRole('dialog', { name: 'Upgrade workflow' });
   await upgrade.getByLabel('Target version').selectOption('3');
   await upgrade.getByLabel('Shared restart node').selectOption(prepare.id);
-  expect(await submit('/runs/upgrade', upgrade.getByRole('button', { name: 'Confirm upgrade' }))).toEqual({ ...command, node: prepare.id, version: 3 });
+  expect(await submit('RunService/UpgradeRun', upgrade.getByRole('button', { name: 'Confirm upgrade' }))).toEqual({ ...command, node: prepare.id, version: 3 });
   await expect(upgrade).toBeHidden();
 
   const width = 320;
@@ -331,11 +335,11 @@ test('Runtime shows node run ports and offers eligible node commands', async ({ 
 
   const job: Job = {
     id: 1, uuid: 'fd000001-0000-4000-8000-000000000001', task_id: 'fd000002-0000-4000-8000-000000000002',
-    run_id: run.uuid, node_run_id: 1, status: 'Scheduled', agent_id: null,
+    run_id: run.uuid, node_run_id: view.node_runs[0][0].uuid, status: 'Scheduled', agent_id: null,
     required_cpu_cores: 1, required_memory_bytes: 1048576, polled_at: null, expired_at: null,
     created_at: timestamp, updated_at: timestamp,
   };
-  await page.route(`**/api/v1/jobs?run_id=${run.uuid}&limit=50`, (route) => route.fulfill({ json: { items: [job], next_cursor: null } }));
+  await mockRpc(page, 'JobService/ListJobs', { run_id: run.uuid, limit: 50, status: undefined }, (route) => route.fulfill({ json: { items: [job], next_cursor: null } }));
   await page.getByRole('button', { name: 'View jobs', exact: true }).click();
   await expect(page).toHaveURL(/#\/schedule$/);
   const runLabels = page.getByTitle(run.uuid, { exact: true });
@@ -357,8 +361,7 @@ test('Node file drawers align to the inspector and preserve download eligibility
     { file_name: otherFile, source: `${prepare.name}.${otherFile}` },
   ], outputs: pendingOutputs };
   const producer = { ...prepareResult, outputs: [...prepareResult.outputs, { file_name: fileName, kind: 'File' }, { file_name: otherFile, kind: 'File' }] } satisfies GraphNode;
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView({ ...view, node_runs: [[succeeded, producer], [pending, inputNode]] }) }));
-  const downloadPath = `**${detailPath}/files/download`;
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => route.fulfill({ json: encodeRunView({ ...view, node_runs: [[succeeded, producer], [pending, inputNode]] }) }));
   const storageOrigin = 'https://rayflow-artifacts.example.invalid';
   const objects = [
     { name: fileName, key: 'objects/source counts.csv', body: 'warehouse,count\nShenzhen,12\n' },
@@ -378,10 +381,10 @@ test('Node file drawers align to the inspector and preserve download eligibility
     if (new URL(request.url()).pathname.endsWith('/files/content')) legacyRequests.push(request.url());
   });
   let reply: 'unavailable' | 'invalid' | 'signed' = 'unavailable';
-  await page.route(downloadPath, (route) => {
+  await mockRpc(page, 'RunService/DownloadRunFile', inspectFields, (route) => {
     requests.push('presign');
-    if (reply === 'unavailable') return route.fulfill({ status: 503, json: { error: 'File temporarily unavailable' } });
-    const object = objects.find(({ name }) => name === route.request().postDataJSON().file_name)!;
+    if (reply === 'unavailable') return route.fulfill({ status: 503, json: { code: 'unavailable', message: 'File temporarily unavailable' } });
+    const object = objects.find(({ name }) => name === rpcBody(route.request()).file_name)!;
     return route.fulfill({ json: {
       catalog: {
         id: 1, uuid: 'fd000003-0000-4000-8000-000000000003', key: object.key, url: `s3://rayflow-fixtures/${object.key}`,
@@ -431,14 +434,14 @@ test('Node file drawers align to the inspector and preserve download eligibility
     const expectedObject = objects.find((object) => object.name === name)!;
     const currentPage = page.url();
     const [presign, fileRequest, file] = await Promise.all([
-      page.waitForRequest(downloadPath),
+      page.waitForRequest(matchesRpc('RunService/DownloadRunFile', inspectFields)),
       context.waitForEvent('request', { predicate: (request) => new URL(request.url()).origin === storageOrigin }),
       page.waitForEvent('download'),
       button.click(),
     ]);
-    const command = { node_id: nodeId, direction, file_name: name, revision: run.revision };
+    const command = { run_id: run.uuid, node_id: nodeId, direction, file_name: name, revision: run.revision };
     expect(presign.method()).toBe('POST');
-    expect(presign.postDataJSON()).toEqual(command);
+    expect(rpcBody(presign)).toEqual(command);
     expect((await presign.allHeaders())['x-rayflow-request']).toBe('1');
     expect(fileRequest.method()).toBe('GET');
     expect(fileRequest.url()).toBe(expectedObject.url);
@@ -505,7 +508,7 @@ test('Runtime UUIDs reveal and copy the full identifier without opening the run'
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.emulateMedia({ colorScheme: 'light' });
   await mockRuntime(page);
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: encodeRunView(view) }));
+  await mockRpc(page, 'RunService/InspectRun', inspectFields, (route) => route.fulfill({ json: encodeRunView(view) }));
   await selectWorkflow(page);
   const table = page.getByRole('table');
   for (const [kind, id] of [['run', run.uuid], ['data', run.data_id]]) {

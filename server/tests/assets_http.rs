@@ -1,3 +1,7 @@
+#[path = "support/connect.rs"]
+mod connect;
+#[path = "support/resource_request.rs"]
+mod resource_request;
 mod support;
 
 use std::{
@@ -11,7 +15,7 @@ use std::{
 
 use axum::{
     Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{Request, State},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
@@ -30,7 +34,6 @@ use serde_json::{Value, json};
 use server::{App, Config, config::StorageConfig, router};
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, sync::Mutex};
-use tower::ServiceExt;
 use uuid::Uuid;
 
 type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
@@ -121,41 +124,7 @@ async fn fixture(db: toasty::Db) -> (App<toasty::Db>, Objects, CopyCount, Delete
     )
 }
 
-async fn request(
-    app: &Router,
-    method: Method,
-    path: &str,
-    json: Value,
-    status: StatusCode,
-) -> Value {
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(method.clone())
-                .uri(format!("/api/v1{path}"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let actual = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1_000_000)
-        .await
-        .unwrap();
-    assert_eq!(
-        actual,
-        status,
-        "{method} {path}: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    }
-}
+use resource_request::request;
 
 async fn post(app: &Router, path: &str, json: Value, status: StatusCode) -> Value {
     request(app, Method::POST, path, json, status).await
@@ -281,23 +250,11 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
             upload_url.path().into(),
             Bytes::from_static(b"oversized file"),
         );
-        let bad = post(
-            &app,
-            &commit,
-            upload_ref.clone(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+        let bad = post(&app, &commit, upload_ref.clone(), StatusCode::BAD_REQUEST).await;
         assert_eq!(bad["error_code"], "RAYFLOW_ASSET_INTEGRITY");
         assert_eq!(copies.load(Ordering::Relaxed), 0);
         upload(&browser, &pending, OTHER).await;
-        let bad = post(
-            &app,
-            &commit,
-            upload_ref.clone(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-        )
-        .await;
+        let bad = post(&app, &commit, upload_ref.clone(), StatusCode::BAD_REQUEST).await;
         assert_eq!(bad["error_code"], "RAYFLOW_ASSET_INTEGRITY");
         assert_eq!(
             db.get_catalog(staging.uuid).await.unwrap(),
@@ -418,7 +375,7 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
                 .is_none()
         );
 
-        let snapshot = post(&app, &publish, json!({}), StatusCode::CREATED).await;
+        let snapshot = post(&app, &publish, json!({}), StatusCode::OK).await;
         assert_eq!(snapshot["version"], 1);
         assert_eq!(
             snapshot["nodes"][0]["assets"][0]["asset_id"],
@@ -436,7 +393,7 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
             &app,
             "/runs/start",
             json!({"data_id": Uuid::new_v4(), "graph_id": graph.id}),
-            StatusCode::ACCEPTED,
+            StatusCode::OK,
         )
         .await;
         assert_eq!(pilot.step().await.unwrap().tasks, 1);
@@ -462,7 +419,7 @@ async fn assets_publish_only_verified_bytes_and_isolate_upload_replays() {
         )
         .await;
         assert_eq!(
-            post(&app, &publish, json!({}), StatusCode::CREATED).await["version"],
+            post(&app, &publish, json!({}), StatusCode::OK).await["version"],
             2
         );
         let presign =
@@ -566,7 +523,7 @@ async fn imported_asset_is_bound_to_its_verified_copy() {
             "format":"application/json",
             "sha256":format!("{:x}", Sha256::digest(BYTES)),
         });
-        post(&app, path, import.clone(), StatusCode::UNPROCESSABLE_ENTITY).await;
+        post(&app, path, import.clone(), StatusCode::BAD_REQUEST).await;
         objects
             .lock()
             .await
@@ -630,8 +587,8 @@ async fn cancel_releases_only_the_owners_unpublished_version() {
             .unwrap();
         let browser = reqwest::Client::builder().no_proxy().build().unwrap();
         upload(&browser, &old, b"old").await;
-        post(&app, path, json!({}), StatusCode::NO_CONTENT).await;
-        post(&app, path, json!({}), StatusCode::NO_CONTENT).await;
+        post(&app, path, json!({}), StatusCode::OK).await;
+        post(&app, path, json!({}), StatusCode::OK).await;
         assert!(objects.lock().await.is_empty());
         assert!(db.get_catalog(staging.uuid).await.unwrap().is_none());
 

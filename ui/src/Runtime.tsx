@@ -1,7 +1,7 @@
 import { randomUUID } from './uuid';
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Activity, ArrowRight, ArrowUpCircle, ArrowUpRight, Box, CircleCheck, Clock3, Download, GitBranch, Play, Plus, RotateCcw, Workflow, X } from 'lucide-react';
-import { dateTime, isHttpDownloadUrl, relativeTime, send, shortId, usePaged, useRemote } from './api';
+import { dateTime, isHttpDownloadUrl, relativeTime, rpcKey, send, shortId, usePaged, useRemote } from './api';
 import { Back, Badge, Details, Empty, ErrorBanner, Loading, Modal, PageHeader, Pagination, Refresh, SearchBox, UuidCopy, UuidText } from './components';
 import FlowCanvas from './FlowCanvas';
 import RuntimeNodeArtifacts, { useNodeArchives } from './RuntimeNodeArtifacts';
@@ -34,11 +34,10 @@ export default function Runtime({ notify, openJobs, graphId, onGraphChange }: {
   const [upgrading, setUpgrading] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [search, setSearch] = useState('');
-  const graph = useRemote(graphId ? `/graphs/${encodeURIComponent(graphId)}` : null, readGraph);
+  const graph = useRemote(graphId ? rpcKey('GraphService/ReadGraph', { graph_id: graphId }) : null, readGraph);
   const workflow = graphId ? { id: graphId, name: graph.data?.name ?? `Workflow ${graphId}` } : null;
   const workflowName = graph.data?.name ?? (graphId ? `Workflow ${shortId(graphId)}` : '');
-  const path = graphId ? `/runs?graph_id=${encodeURIComponent(graphId)}` : null;
-  const result = usePaged<Run>(path);
+  const result = usePaged<Run>(graphId ? 'RunService/ListRuns' : null, { graph_id: graphId });
   const rows = result.data?.items.filter((run) => `${run.uuid} ${run.data_id}`.toLowerCase().includes(search.toLowerCase().trim())) ?? [];
   useEffect(() => {
     setSelected(null); setSearch(''); setStarting(false); setRerunning(null); setUpgrading(null);
@@ -100,8 +99,8 @@ function StartRun({ close, completed, workflow }: { close: () => void; completed
         if (annotations.has(key)) throw new Error(`Annotation key "${key}" is already used.`);
         annotations.set(key, value);
       }
-      await readGraph(`/graphs/${graphId}`);
-      await send('/runs/start', {
+      await readGraph(rpcKey('GraphService/ReadGraph', { graph_id: graphId }));
+      await send('RunService/StartRun', {
         graph_id: graphId,
         data_id: dataId,
         nodes: [],
@@ -137,7 +136,7 @@ function StartRun({ close, completed, workflow }: { close: () => void; completed
 }
 
 function RunDetail({ id, close, notify, openJobs }: { id: string; close: () => void; notify: (message: string) => void; openJobs: (runId: string) => void }) {
-  const result = useRemote(`/runs/${id}`, readRunView);
+  const result = useRemote(rpcKey('RunService/InspectRun', { run_id: id }), readRunView);
   const inspector = useRef<HTMLElement>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [upgrading, setUpgrading] = useState(false);
@@ -187,7 +186,7 @@ function RuntimeNodeDetails({ runId, node, nodeRun, revision, inspector }: {
   async function download(direction: FileDirection, fileName: string) {
     setBusy(`${direction}:${fileName}`); setError(undefined);
     try {
-      const transfer = await send<RunFileTransfer>(`/runs/${runId}/files/download`, { node_id: node.id, direction, file_name: fileName, revision });
+      const transfer = await send<RunFileTransfer>('RunService/DownloadRunFile', { run_id: runId, node_id: node.id, direction, file_name: fileName, revision });
       const signed = transfer?.presigned;
       if (signed?.operation !== 'download' || !isHttpDownloadUrl(signed.url)) {
         throw new Error('The server did not return a valid download link.');
@@ -230,7 +229,7 @@ function RuntimeNodeDetails({ runId, node, nodeRun, revision, inspector }: {
 }
 
 function UpgradeRun({ id, close, completed }: { id: string; close: () => void; completed: (message: string) => void }) {
-  const result = useRemote(`/runs/${id}`, readRunView);
+  const result = useRemote(rpcKey('RunService/InspectRun', { run_id: id }), readRunView);
   const [busy, setBusy] = useState(false);
   return <Modal title="Upgrade workflow" close={() => { if (!busy) close(); }}>
     <ErrorBanner error={result.error} retry={result.refresh} />
@@ -240,12 +239,12 @@ function UpgradeRun({ id, close, completed }: { id: string; close: () => void; c
 
 function UpgradeForm({ view, stale, busy, setBusy, close, completed }: { view: RunView; stale: boolean; busy: boolean; setBusy: (busy: boolean) => void; close: () => void; completed: (message: string) => void }) {
   const { run } = view;
-  const versions = usePaged(`/graphs?graph_id=${run.graph_id}`, readGraphPage);
+  const versions = usePaged('GraphService/ListGraphs', { graph_id: run.graph_id }, readGraphPage);
   const [version, setVersion] = useState('');
   const [nodeId, setNodeId] = useState('');
   const [error, setError] = useState<string>();
   const target = versions.data?.items.find((graph) => String(graph.version) === version && graph.version > run.version);
-  const shared = useRemote<string[]>(target ? `/graphs/${run.graph_id}/shared-nodes?from_version=${run.version}&version=${target.version}` : null);
+  const shared = useRemote<string[]>(target ? rpcKey('GraphService/SharedGraphNodes', { graph_id: run.graph_id, from_version: run.version, version: target.version }) : null);
   const nodes = view.graph.nodes.filter((node) => shared.data?.includes(node.id));
   const node = nodes.find((item) => item.id === nodeId);
   const allowed = target && node && !stale && !versions.error && !shared.error && canRunCommand(run, findNodeRun(view, node.id)?.[0], 'rerun');
@@ -255,7 +254,7 @@ function UpgradeForm({ view, stale, busy, setBusy, close, completed }: { view: R
     if (!allowed || !target || !node || busy) return;
     setBusy(true); setError(undefined);
     try {
-      await send('/runs/upgrade', { graph_id: run.graph_id, data_id: run.data_id, version: target.version, node: node.id });
+      await send('RunService/UpgradeRun', { graph_id: run.graph_id, data_id: run.data_id, version: target.version, node: node.id });
       completed(`Upgrade command accepted for v${target.version} from ${node.name}. Waiting for the pilot.`);
     } catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }
@@ -286,7 +285,7 @@ function UpgradeForm({ view, stale, busy, setBusy, close, completed }: { view: R
 }
 
 function RunCommand({ id, action, initialNode, close, completed }: { id: string; action: RunAction; initialNode?: string; close: () => void; completed: (message: string) => void }) {
-  const result = useRemote(`/runs/${id}`, readRunView);
+  const result = useRemote(rpcKey('RunService/InspectRun', { run_id: id }), readRunView);
   const [nodeId, setNodeId] = useState(initialNode ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
@@ -299,7 +298,7 @@ function RunCommand({ id, action, initialNode, close, completed }: { id: string;
     if (!view || !node || !allowed || busy) return;
     setBusy(true); setError(undefined);
     try {
-      await send(`/runs/${action}`, { graph_id: view.run.graph_id, data_id: view.run.data_id, node: node.id });
+      await send(action === 'rerun' ? 'RunService/RerunRun' : 'RunService/ResumeRun', { graph_id: view.run.graph_id, data_id: view.run.data_id, node: node.id });
       completed(`${action === 'resume' ? 'Resume' : 'Rerun'} command accepted for ${node.name}. Waiting for the pilot.`);
     } catch (failure) { setError((failure as Error).message); }
     finally { setBusy(false); }

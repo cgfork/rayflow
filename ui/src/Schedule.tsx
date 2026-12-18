@@ -13,9 +13,7 @@ export default function Schedule({ notify, filter, clearFilter }: { notify: (mes
   const [action, setAction] = useState<'cancel' | 'terminate' | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
-  const params = new URLSearchParams(filter);
-  if (status) params.set('status', status);
-  const result = usePaged<Job>(`/jobs?${params}`);
+  const result = usePaged<Job>('JobService/ListJobs', { ...filter, status: status || undefined });
   const rows = result.data?.items.filter((job) => `${job.uuid} ${job.run_id} ${job.agent_id ?? ''}`.includes(search.toLowerCase())) ?? [];
   const job = selected && (result.data?.items.find((item) => item.uuid === selected.uuid) ?? selected);
   const gpuMemory = job?.required_gpu_memory_bytes ?? 0;
@@ -23,7 +21,7 @@ export default function Schedule({ notify, filter, clearFilter }: { notify: (mes
     if (!job || !action || !job.agent_id) return;
     setBusy(true); setError(undefined);
     try {
-      await send(`/job/${action}`, { job_id: job.uuid, agent_id: job.agent_id });
+      await send(action === 'cancel' ? 'JobService/CancelJob' : 'JobService/TerminateJob', { job_id: job.uuid, agent_id: job.agent_id });
       notify(`Job ${shortId(job.uuid)} terminated. Its task event is queued for the pilot.`);
       setAction(null); setSelected(null); result.refresh();
     } catch (failure) { setError((failure as Error).message); result.refresh(); }

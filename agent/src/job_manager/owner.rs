@@ -55,8 +55,8 @@ pub(super) fn acquire(settings: &Settings) -> Result<File, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rayflow_api::agent::ResourceCapacity;
     use tempfile::tempdir;
+    use workflow::ResourceCapacity;
 
     #[test]
     fn owner_lock_excludes_a_second_manager_and_releases_on_drop() {

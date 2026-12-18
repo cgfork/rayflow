@@ -15,9 +15,9 @@ forward, deferred, resumed, and recovered across processes.
 
 ## Quick Start
 
-Use rustup to install the nightly pinned in `rust-toolchain.toml`. The server
-uses return-type notation to require `Send` futures from native async graph
-store methods.
+Install the nightly pinned in `rust-toolchain.toml` with rustup and install
+the Protocol Buffers compiler (`protoc`). The build uses it to generate the
+ConnectRPC services and clients.
 
 ```sh
 rustup show active-toolchain

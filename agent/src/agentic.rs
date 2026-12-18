@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     JobManager,
-    client::{Client, PollResponse},
+    client::Client,
     containerd::{Containerd, docker::DockerContainerd},
     errors::Error,
     settings::Settings,
@@ -103,15 +103,15 @@ where
         let _ = stop.wait_for(|stopped| *stopped).await;
     }
 
-    async fn poll_after(&self, delay: Duration) -> Result<PollResponse, Error> {
+    async fn poll_after(&self, delay: Duration) -> Result<Vec<Job>, Error> {
         if !delay.is_zero() {
             sleep(delay).await;
         }
         let request = self
             .manager
             .settings()
-            .poll_request(self.manager.active_job_ids());
-        self.manager.client().poll(&request).await
+            .poll_request(self.manager.active_job_ids())?;
+        self.manager.client().poll(request).await
     }
 
     async fn poll_jobs(&self, recovered: Vec<Job>) -> Result<(), Error> {
@@ -125,8 +125,8 @@ where
                 _ = starting.next(), if !starting.is_empty() => {}
                 response = &mut polling => {
                     match response {
-                        Ok(response) => {
-                            for job in response.jobs {
+                        Ok(jobs) => {
+                            for job in jobs {
                                 starting.push(self.manager.start(job));
                             }
                         }

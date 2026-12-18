@@ -8,14 +8,9 @@ use std::{
     time::Duration,
 };
 
-use agent::{
-    client::{Client, Transfer},
-    errors::Error,
-    settings::Settings,
-    transfer::JobTransfer,
-};
+use agent::{client::Client, errors::Error, settings::Settings, transfer::JobTransfer};
 use axum::{
-    Json, Router,
+    Router,
     body::Bytes,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
@@ -23,14 +18,13 @@ use axum::{
     routing::{get, post, put},
 };
 use catalog::{
-    PresignOperation, PresignedUrl,
+    PresignOperation, PresignedUrl, Transfer,
     directory::{
         DIRECTORY_FORMAT, DIRECTORY_MANIFEST, DirectoryEntry, DirectoryManifest, EntryKind,
     },
     model::Catalog,
 };
 use jiff::Timestamp;
-use rayflow_api::agent::ResourceCapacity;
 use rayflow_core::{
     graph::{
         Asset, Input, Kind, Output,
@@ -39,11 +33,16 @@ use rayflow_core::{
     scheduler::{db::Status, domain::Job},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio::{fs, net::TcpListener};
 use uuid::Uuid;
+use workflow::ResourceCapacity;
+
+#[path = "support/connect.rs"]
+mod connect;
+use connect::{RpcRequest, rpc_response};
 
 const SOURCE: &[u8] = b"input bytes\0\xff";
 const CORRUPT_ASSET: &[u8] = b"wrong bytes\0\xff";
@@ -194,19 +193,22 @@ struct Commit {
 
 async fn presign_input(
     State(fixture): State<Arc<Fixture>>,
-    Json(claim): Json<Claim>,
-) -> Json<Transfer> {
+    RpcRequest(claim): RpcRequest<Claim>,
+) -> impl IntoResponse {
     fixture.verify_claim(&claim);
     assert_eq!(claim.filename, "original.bin");
     fixture.record(format!("presign {}", claim.filename));
-    Json(fixture.transfer(
-        Uuid::new_v4(),
-        "original.bin",
-        SOURCE.len() as u64,
-        "bin",
-        PresignOperation::Download,
-        "original.bin",
-    ))
+    rpc_response(
+        "JobService/PresignInput",
+        fixture.transfer(
+            Uuid::new_v4(),
+            "original.bin",
+            SOURCE.len() as u64,
+            "bin",
+            PresignOperation::Download,
+            "original.bin",
+        ),
+    )
 }
 
 async fn download_object(
@@ -222,8 +224,8 @@ async fn download_object(
 
 async fn prepare_output(
     State(fixture): State<Arc<Fixture>>,
-    Json(request): Json<Prepare>,
-) -> Json<Value> {
+    RpcRequest(request): RpcRequest<Prepare>,
+) -> impl IntoResponse {
     fixture.verify_claim(&request.claim);
     let uuid = Uuid::new_v4();
     let filename = request.claim.filename;
@@ -246,7 +248,9 @@ async fn prepare_output(
             bytes: None,
         },
     );
-    Json(json!({"transfer": transfer}))
+    let mut body = json!(transfer);
+    body["catalog_uuid"] = json!(uuid);
+    rpc_response("JobService/PrepareOutput", body)
 }
 
 async fn upload_object(
@@ -268,14 +272,14 @@ async fn upload_object(
 
 async fn commit_output(
     State(fixture): State<Arc<Fixture>>,
-    Json(request): Json<Commit>,
-) -> Json<Value> {
+    RpcRequest(request): RpcRequest<Commit>,
+) -> impl IntoResponse {
     fixture.verify_claim(&request.claim);
     let mut traffic = fixture.traffic.lock().unwrap();
     let upload = traffic.uploads.get(&request.catalog_uuid).unwrap();
     assert_eq!(upload.filename, request.claim.filename);
     assert!(upload.bytes.is_some());
-    let catalog = fixture
+    let mut catalog = fixture
         .transfer(
             request.catalog_uuid,
             &upload.filename,
@@ -288,7 +292,11 @@ async fn commit_output(
     traffic
         .calls
         .push(format!("commit {}", request.claim.filename));
-    Json(json!({"file_uuid": Uuid::new_v4(), "catalog": catalog}))
+    catalog.uploaded = true;
+    rpc_response(
+        "JobService/CommitOutput",
+        json!({"file_uuid": Uuid::new_v4(), "catalog": catalog}),
+    )
 }
 
 struct AssetJob {
@@ -336,9 +344,9 @@ fn asset_routes(fixture: Arc<Fixture>, jobs: &[&AssetJob], corrupt_first_downloa
         .collect();
     Router::new()
         .route(
-            "/api/v1/job/asset/presign",
+            "/api/v1/rayflow.v1.AssetService/PresignJobAsset",
             post(
-                move |State(fixture): State<Arc<Fixture>>, Json(claim): Json<Claim>| {
+                move |State(fixture): State<Arc<Fixture>>, RpcRequest(claim): RpcRequest<Claim>| {
                     assert_eq!(claim.agent_id, fixture.agent_id);
                     let asset_id = assignments[&(claim.job_id, claim.filename)];
                     async move {
@@ -354,7 +362,7 @@ fn asset_routes(fixture: Arc<Fixture>, jobs: &[&AssetJob], corrupt_first_downloa
                         let mut body = serde_json::to_value(transfer).unwrap();
                         body["asset_id"] = json!(asset_id);
                         body["sha256"] = json!(format!("{:x}", Sha256::digest(SOURCE)));
-                        Json(body)
+                        rpc_response("AssetService/PresignJobAsset", body)
                     }
                 },
             ),
@@ -665,74 +673,76 @@ async fn refreshes_asset_grants_without_restarting_completed_ranges() {
     let sha256 = format!("{:x}", Sha256::digest(&bytes));
     let object = bytes.clone();
 
-    let routes = Router::new()
-        .route(
-            "/api/v1/job/asset/presign",
-            post(
-                move |State(fixture): State<Arc<Fixture>>, Json(claim): Json<Claim>| async move {
-                    fixture.verify_claim(&claim);
-                    assert_eq!(claim.filename, "asset.bin");
-                    let grant = {
-                        let mut traffic = fixture.traffic.lock().unwrap();
-                        let grant = 1 + traffic
-                            .calls
-                            .iter()
-                            .filter(|call| call.starts_with("grant "))
-                            .count();
-                        traffic.calls.push(format!("grant {grant}"));
-                        grant
-                    };
-                    let mut transfer = fixture.transfer(
-                        catalog_id,
-                        "asset",
-                        SIZE as u64,
-                        "application/octet-stream",
-                        PresignOperation::Download,
-                        "ranged-asset",
-                    );
-                    transfer.multipart = true;
-                    transfer
-                        .presigned
-                        .headers
-                        .insert(SIGNATURE.into(), grant.to_string());
-                    let mut body = serde_json::to_value(transfer).unwrap();
-                    body["asset_id"] = json!(asset_id);
-                    body["sha256"] = json!(sha256);
-                    Json(body)
-                },
-            ),
-        )
-        .route(
-            "/objects/ranged-asset",
-            get(
-                move |State(fixture): State<Arc<Fixture>>, headers: HeaderMap| async move {
-                    let grant: usize = headers[SIGNATURE].to_str().unwrap().parse().unwrap();
-                    let range = headers[header::RANGE].to_str().unwrap();
-                    let (start, end) = range
-                        .strip_prefix("bytes=")
-                        .unwrap()
-                        .split_once('-')
-                        .unwrap();
-                    let start: usize = start.parse().unwrap();
-                    let end: usize = end.parse().unwrap();
-                    fixture.record(format!("range {start} with grant {grant}"));
-                    // Each grant expires before the next range begins.
-                    if grant != 1 + start / PART_SIZE {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
-                    (
-                        StatusCode::PARTIAL_CONTENT,
-                        [
-                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{SIZE}")),
-                            (header::ETAG, "\"pinned\"".into()),
-                        ],
-                        object.slice(start..=end),
-                    )
-                        .into_response()
-                },
-            ),
-        )
-        .with_state(fixture.clone());
+    let routes =
+        Router::new()
+            .route(
+                "/api/v1/rayflow.v1.AssetService/PresignJobAsset",
+                post(
+                    move |State(fixture): State<Arc<Fixture>>,
+                          RpcRequest(claim): RpcRequest<Claim>| async move {
+                        fixture.verify_claim(&claim);
+                        assert_eq!(claim.filename, "asset.bin");
+                        let grant = {
+                            let mut traffic = fixture.traffic.lock().unwrap();
+                            let grant = 1 + traffic
+                                .calls
+                                .iter()
+                                .filter(|call| call.starts_with("grant "))
+                                .count();
+                            traffic.calls.push(format!("grant {grant}"));
+                            grant
+                        };
+                        let mut transfer = fixture.transfer(
+                            catalog_id,
+                            "asset",
+                            SIZE as u64,
+                            "application/octet-stream",
+                            PresignOperation::Download,
+                            "ranged-asset",
+                        );
+                        transfer.multipart = true;
+                        transfer
+                            .presigned
+                            .headers
+                            .insert(SIGNATURE.into(), grant.to_string());
+                        let mut body = serde_json::to_value(transfer).unwrap();
+                        body["asset_id"] = json!(asset_id);
+                        body["sha256"] = json!(sha256);
+                        rpc_response("AssetService/PresignJobAsset", body)
+                    },
+                ),
+            )
+            .route(
+                "/objects/ranged-asset",
+                get(
+                    move |State(fixture): State<Arc<Fixture>>, headers: HeaderMap| async move {
+                        let grant: usize = headers[SIGNATURE].to_str().unwrap().parse().unwrap();
+                        let range = headers[header::RANGE].to_str().unwrap();
+                        let (start, end) = range
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        let start: usize = start.parse().unwrap();
+                        let end: usize = end.parse().unwrap();
+                        fixture.record(format!("range {start} with grant {grant}"));
+                        // Each grant expires before the next range begins.
+                        if grant != 1 + start / PART_SIZE {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [
+                                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{SIZE}")),
+                                (header::ETAG, "\"pinned\"".into()),
+                            ],
+                            object.slice(start..=end),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(fixture.clone());
     let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let stage = settings
         .asset_dir
@@ -773,9 +783,18 @@ async fn transfers_renamed_input_and_commits_file_and_directory_outputs_once() {
     settings.request_timeout = Duration::from_secs(5);
     let fixture = Arc::new(Fixture::new(settings.server_url.clone(), settings.id));
     let routes = Router::new()
-        .route("/api/v1/job/input/presign", post(presign_input))
-        .route("/api/v1/job/output/prepare", post(prepare_output))
-        .route("/api/v1/job/output/commit", post(commit_output))
+        .route(
+            "/api/v1/rayflow.v1.JobService/PresignInput",
+            post(presign_input),
+        )
+        .route(
+            "/api/v1/rayflow.v1.JobService/PrepareOutput",
+            post(prepare_output),
+        )
+        .route(
+            "/api/v1/rayflow.v1.JobService/CommitOutput",
+            post(commit_output),
+        )
         .route(
             "/objects/{object}",
             get(download_object).merge(put(upload_object)),

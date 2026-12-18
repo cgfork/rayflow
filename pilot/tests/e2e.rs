@@ -7,18 +7,19 @@ use agent::{
     Agentic, JobManager, StopReason,
     client::Client,
     containerd::{Container, ContainerState, Containerd, docker::DockerContainerd},
-    settings::Settings,
+    settings::{ResourceCapacity, Settings},
 };
 use bollard::exec::{CreateExecOptions, StartExecOptions};
 use coordinator::mysql::MySqlLeaderElection;
 use pilot::Pilot;
-use rayflow_api::agent::ResourceCapacity;
+use rayflow_api::connect::{decode_domain, encode_domain, procedure};
 use rayflow_core::{
     execution::db::{NodeRun, Task},
     graph::domain::{dag::DAG, node::Node, settings::NodeSettings},
     scheduler::db::{Job, Status},
 };
-use reqwest::{Method, StatusCode};
+use reqwest::StatusCode;
+use serde::de::DeserializeSeed;
 use serde_json::{Value, json};
 use toasty::Db;
 use tokio::{net::TcpListener, task::JoinSet, time};
@@ -123,29 +124,23 @@ async fn exercise_workflow(
     send(
         &http,
         &api,
-        Method::PUT,
-        &format!("/graphs/{graph_id}/draft"),
-        json!({"graph": flow, "actor": "docker-e2e"}),
-        StatusCode::OK,
+        "GraphService/WriteGraphDraft",
+        json!({"graph_id": graph_id, "graph": flow, "actor": "docker-e2e"}),
     )
     .await;
     send(
         &http,
         &api,
-        Method::POST,
-        &format!("/graphs/{graph_id}/publish"),
-        json!({"actor": "docker-e2e"}),
-        StatusCode::CREATED,
+        "GraphService/PublishGraphDraft",
+        json!({"graph_id": graph_id, "actor": "docker-e2e"}),
     )
     .await;
     let data_id = Uuid::new_v4();
     send(
         &http,
         &api,
-        Method::POST,
-        "/runs/start",
+        "RunService/StartRun",
         json!({"data_id": data_id, "graph_id": graph_id}),
-        StatusCode::ACCEPTED,
     )
     .await;
     let initial = wait_for_running_job(&db, &docker, None).await;
@@ -168,10 +163,8 @@ async fn exercise_workflow(
     send(
         &http,
         &api,
-        Method::POST,
-        "/runs/resume",
+        "RunService/ResumeRun",
         json!({"data_id": data_id, "graph_id": graph_id, "node": first}),
-        StatusCode::ACCEPTED,
     )
     .await;
     let resumed = wait_for_running_job(&db, &docker, Some(yielded.uuid)).await;
@@ -280,28 +273,29 @@ fn container_name(job_id: Uuid) -> String {
     format!("rayflow-{job_id}")
 }
 
-async fn send(
-    http: &reqwest::Client,
-    api: &str,
-    method: Method,
-    path: &str,
-    body: Value,
-    expected: StatusCode,
-) -> Value {
-    let mut request = http.request(method.clone(), format!("{api}{path}"));
-    if body != Value::Null {
-        request = request.json(&body);
-    }
-    let response = request.send().await.unwrap();
+async fn send(http: &reqwest::Client, api: &str, name: &str, payload: Value) -> Value {
+    let method = procedure(name).expect("registered RPC procedure");
+    let request = encode_domain(method.input(), payload).expect("valid RPC request fixture");
+    let response = http
+        .post(format!("{api}/rayflow.v1.{name}"))
+        .header("connect-protocol-version", "1")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
     let status = response.status();
     let bytes = response.bytes().await.unwrap();
     assert_eq!(
         status,
-        expected,
-        "{method} {path}: {}",
+        StatusCode::OK,
+        "{name}: {}",
         String::from_utf8_lossy(&bytes)
     );
-    serde_json::from_slice(&bytes).unwrap()
+    let response = method
+        .output()
+        .deserialize(&mut serde_json::Deserializer::from_slice(&bytes))
+        .unwrap();
+    decode_domain(&response).unwrap()
 }
 
 async fn wait_for<T, F>(description: &str, mut check: impl FnMut() -> F) -> T
@@ -348,9 +342,14 @@ async fn wait_for_nodes(
     run_id: Uuid,
     statuses: &[(Uuid, &str)],
 ) -> Vec<(NodeRun, Node)> {
-    let path = format!("/runs/{run_id}");
     wait_for(&format!("node states {statuses:?}"), || async {
-        let mut view = send(http, api, Method::GET, &path, Value::Null, StatusCode::OK).await;
+        let mut view = send(
+            http,
+            api,
+            "RunService/InspectRun",
+            json!({"run_id": run_id}),
+        )
+        .await;
         let rows: Vec<(NodeRun, Node)> = serde_json::from_value(view["node_runs"].take()).unwrap();
         statuses
             .iter()

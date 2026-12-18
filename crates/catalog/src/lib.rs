@@ -201,6 +201,15 @@ pub struct PresignedUrl {
     pub expires_at: Timestamp,
 }
 
+/// A signed operation and metadata for its object.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Transfer {
+    pub catalog: model::Catalog,
+    pub presigned: PresignedUrl,
+    #[serde(default)]
+    pub multipart: bool,
+}
+
 /// Provider adapters add signing to a metadata filesystem.
 ///
 /// Implementations resolve a catalog's URL, select the corresponding

@@ -168,12 +168,12 @@ Sign-out ends the Rayflow session, not the company identity provider's session.
 
 | Server endpoint | Behavior |
 | --- | --- |
-| `GET /api/v1/auth/providers` | Public company name and login choices, plus `public_url` when authentication is enabled |
-| `POST /api/v1/auth/login` | JSON `provider` (`local`/`ldap`), `username`, `password` |
+| `POST /api/v1/rayflow.v1.AuthService/GetProviders` | Public company name and login choices, plus `public_url` when authentication is enabled |
+| `POST /api/v1/rayflow.v1.AuthService/Login` | JSON `provider` (`local`/`ldap`), `username`, `password` |
 | `GET /api/v1/auth/oidc/login` | Redirect to company SSO |
 | `GET /api/v1/auth/oidc/callback` | Consume state and complete SSO |
-| `GET /api/v1/auth/me` | Current user, or HTTP 401 |
-| `POST /api/v1/auth/logout` | Revoke the session and expire its cookie |
+| `POST /api/v1/rayflow.v1.AuthService/GetSession` | Current user, or HTTP 401 |
+| `POST /api/v1/rayflow.v1.AuthService/Logout` | Revoke the session and expire its cookie |
 
 Cookie-authenticated writes, password login, and logout require
 `X-Rayflow-Request: 1`. If present, `Origin` must exactly match `public_url`.

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { ArrowRight, GitBranch, LogIn } from 'lucide-react';
+import { Code } from '@connectrpc/connect';
 import App from './App';
 import { ThemePicker } from './Theme';
-import { api, ApiError, send } from './api';
+import { ApiError, send } from './api';
 import { Loading } from './components';
 
 export type User = { id: string; provider: string; subject: string; name: string; email?: string };
@@ -32,11 +33,11 @@ export default function Auth() {
     setLoading(true);
     async function load() {
       try {
-        const configuration = await api<Configuration>('/auth/providers', { signal: controller.signal });
+        const configuration = await send<Configuration>('AuthService/GetProviders', {}, { signal: controller.signal });
         let current: User | null = null;
         if (configuration.enabled) {
-          try { current = await api<User>('/auth/me', { signal: controller.signal }); }
-          catch (error) { if (!(error instanceof ApiError && error.status === 401)) throw error; }
+          try { current = await send<User>('AuthService/GetSession', {}, { signal: controller.signal }); }
+          catch (error) { if (!(error instanceof ApiError && error.code === Code.Unauthenticated)) throw error; }
         }
         if (!controller.signal.aborted) {
           setConfig(configuration); setUser(current);
@@ -56,12 +57,12 @@ export default function Auth() {
   }, []);
 
   const logout = useCallback(async () => {
-    await send<void>('/auth/logout', {});
+    await send<void>('AuthService/Logout');
     setUser(null); setPassword(''); setError('');
   }, []);
   async function login(event: FormEvent) {
     event.preventDefault(); setBusy(true); setError('');
-    try { setUser(await send<User>('/auth/login', { provider, username, password })); }
+    try { setUser(await send<User>('AuthService/Login', { provider, username, password })); }
     catch (error) { setError(error instanceof Error ? error.message : 'Sign-in failed'); }
     finally { setBusy(false); setPassword(''); }
   }

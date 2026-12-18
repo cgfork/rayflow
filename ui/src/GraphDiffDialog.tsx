@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { GitCompare } from 'lucide-react';
-import { shortId, usePaged, useRemote } from './api';
+import { rpcKey, shortId, usePaged, useRemote } from './api';
 import { Badge, ErrorBanner, Loading, Modal, Pagination } from './components';
 import { readGraphPage } from './graphApi';
 import FlowCanvas, { type CanvasChange, type CanvasDiff } from './FlowCanvas';
@@ -54,20 +54,23 @@ function versionKey(graph: GraphVersion) {
   return `${graph.id}:${graph.version}`;
 }
 
-function diffPath(base: GraphVersion, target: GraphVersion) {
-  const query = new URLSearchParams({ from_version: String(base.version), version: String(target.version) });
-  if (base.id !== target.id) query.set('from_graph_id', base.id);
-  return `/graphs/${encodeURIComponent(target.id)}/diff?${query}`;
+function compareGraphs(base: GraphVersion, target: GraphVersion) {
+  return rpcKey('GraphService/CompareGraphs', {
+    graph_id: target.id,
+    from_version: base.version,
+    version: target.version,
+    from_graph_id: base.id === target.id ? undefined : base.id,
+  });
 }
 
 export default function GraphDiffDialog({ target, close }: { target: Graph; close: () => void }) {
   const [allWorkflows, setAllWorkflows] = useState(false);
   const [selected, setSelected] = useState('');
   const [base, setBase] = useState<Graph>();
-  const versions = usePaged(allWorkflows ? '/graphs' : `/graphs?graph_id=${encodeURIComponent(target.id)}`, readGraphPage);
+  const versions = usePaged('GraphService/ListGraphs', { graph_id: allWorkflows ? undefined : target.id }, readGraphPage);
   const choices = versions.data?.items.filter((graph) => versionKey(graph) !== versionKey(target)) ?? [];
   const chosen = choices.find((graph) => versionKey(graph) === selected);
-  const comparison = useRemote<GraphComparison>(base ? diffPath(base, target) : null);
+  const comparison = useRemote<GraphComparison>(base ? compareGraphs(base, target) : null);
 
   function selectVersion(value: string) {
     setSelected(value);

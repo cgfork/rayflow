@@ -12,6 +12,10 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("unexpected HTTP status {0}")]
     UnexpectedStatus(reqwest::StatusCode),
+    #[error(transparent)]
+    Connect(connectrpc::ConnectError),
+    #[error(transparent)]
+    RpcCodec(#[from] rayflow_api::connect::CodecError),
     #[error("commit acknowledged catalog {actual}, expected {expected}")]
     CatalogMismatch {
         expected: uuid::Uuid,
@@ -39,6 +43,15 @@ pub enum Error {
     MissingImage,
     #[error("container provider error: {0}")]
     Provider(String),
+}
+
+impl From<connectrpc::ConnectError> for Error {
+    fn from(error: connectrpc::ConnectError) -> Self {
+        if error.http_status().is_redirection() {
+            return Self::UnexpectedStatus(error.http_status());
+        }
+        Self::Connect(error)
+    }
 }
 
 impl Error {

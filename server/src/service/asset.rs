@@ -3,29 +3,28 @@
 use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
 use catalog::{
-    CatalogOptionalData, CatalogSystem, ObjectStorage, PresignOperation, PresignedUrl,
+    CatalogOptionalData, CatalogSystem, ObjectStorage, PresignOperation, PresignedUrl, Transfer,
     directory::DIRECTORY_FORMAT,
     model::{Asset, AssetPromotion, Catalog},
     path::validate_relative_path,
 };
+use connectrpc::{Encodable, RequestContext, Response, ServiceRequest, ServiceResult};
 use futures_util::StreamExt;
 use jiff::Timestamp;
 use percent_encoding::percent_decode_str;
+use rayflow_api::connect::v1::{self, AssetDescriptor};
 use rayflow_core::graph::{Graph, GraphStore, domain::dag::DAG};
 use rayflow_core::scheduler::db::Job;
 use sha2::{Digest, Sha256};
 use toasty::{Executor, Transaction, schema::Model};
 use uuid::Uuid;
 
-use super::{App, AppError, Page, PageQuery};
+use super::connect::{actor, encode, page, uuid};
+use super::{App, AppError, Page};
 use crate::config::StorageConfig;
-use rayflow_api::{
-    asset::{
-        AssetDescriptor, AssetTransfer, ImportAssetRequest, PrepareAssetRequest,
-        PrepareAssetResponse, PresignJobAssetRequest, PublishedAsset,
-    },
-    run::Transfer,
-};
+
+type PublishedAsset = (AssetDescriptor, Catalog);
+type AssetGrant = (Uuid, String, Transfer);
 
 // Single-request S3 copy supports objects up to five gigabytes.
 const MAX_ASSET_BYTES: u64 = 5_000_000_000;
@@ -130,15 +129,16 @@ fn asset_descriptor(asset: Asset) -> Result<AssetDescriptor, AppError> {
         .published_at
         .ok_or(AppError::AssetNotFound(asset.uuid))?;
     Ok(AssetDescriptor {
-        asset_id: asset.uuid,
+        asset_id: asset.uuid.to_string(),
         name: asset.name,
         version: asset.version,
         size: asset.size,
         format: asset.format,
         sha256: digest_string(&asset.sha256),
         created_by: asset.created_by,
-        created_at: asset.created_at,
-        published_at,
+        created_at: asset.created_at.to_string(),
+        published_at: published_at.to_string(),
+        ..Default::default()
     })
 }
 
@@ -201,10 +201,7 @@ async fn published_catalog(db: &mut impl Executor, asset: &Asset) -> Result<Cata
 
 async fn published_asset(db: &mut impl Executor, asset: Asset) -> Result<PublishedAsset, AppError> {
     let catalog = published_catalog(db, &asset).await?;
-    Ok(PublishedAsset {
-        asset: asset_descriptor(asset)?,
-        catalog,
-    })
+    Ok((asset_descriptor(asset)?, catalog))
 }
 
 fn staging_key(asset: &Asset) -> Result<String, AppError> {
@@ -325,295 +322,6 @@ pub(super) async fn validate_graph_assets(
 }
 
 impl<S> App<S> {
-    pub(crate) async fn list_assets(
-        &self,
-        page: PageQuery,
-        name: Option<String>,
-    ) -> Result<Page<AssetDescriptor>, AppError> {
-        let page = page.request()?;
-        let mut db = self.db.clone();
-        let mut query = Asset::filter(Asset::fields().published_at().is_some());
-        if let Some(name) = name {
-            query = query.filter(Asset::fields().name().eq(name));
-        }
-        if let Some(before) = page.before() {
-            query = query.filter(Asset::fields().id().lt(before));
-        }
-        let rows = query
-            .order_by(Asset::fields().id().desc())
-            .limit(page.limit() + 1)
-            .exec(&mut db)
-            .await?;
-        let page = Page::new(rows, page.limit(), |asset| asset.id);
-        Ok(Page {
-            items: page
-                .items
-                .into_iter()
-                .map(asset_descriptor)
-                .collect::<Result<_, _>>()?,
-            next_cursor: page.next_cursor,
-        })
-    }
-
-    pub(crate) async fn read_asset(&self, asset_id: Uuid) -> Result<AssetDescriptor, AppError> {
-        asset_descriptor(load_asset(&mut self.db.clone(), asset_id).await?)
-    }
-
-    pub(crate) async fn prepare_asset(
-        &self,
-        request: PrepareAssetRequest,
-        actor: &str,
-    ) -> Result<PrepareAssetResponse, AppError> {
-        validate_size(request.size)?;
-        let version = AssetVersion::new(
-            request.name,
-            request.version,
-            request.sha256,
-            request.format,
-        )?;
-        let config = self.asset_storage()?;
-        let asset_id = Uuid::new_v4();
-        let upload_id = Uuid::new_v4();
-        let staging = asset_key(config, &format!("asset-staging/{asset_id}/{upload_id}"));
-        let source_url = config.object_url(&staging)?;
-        let mut db = self.db.clone();
-        let mut tx = db.transaction().await?;
-        let asset = Self::reserve_asset(
-            &mut tx,
-            &version,
-            asset_id,
-            Some(upload_id),
-            source_url,
-            request.size,
-            actor,
-        )
-        .await?;
-        if asset.published_at.is_some() {
-            let asset = published_asset(&mut tx, asset).await?;
-            tx.commit().await?;
-            return Ok(PrepareAssetResponse::Published { asset });
-        }
-        verify_upload_owner(&asset, actor)?;
-        let upload_id = asset.upload_id.ok_or(AppError::AssetConflict)?;
-        let catalog = reserve_staging_catalog(&mut tx, &asset).await?;
-        let mut upload = self.sign_asset(
-            config,
-            &catalog,
-            PresignOperation::UploadSized { size: asset.size },
-            config.presign_ttl,
-        )?;
-        upload.operation = PresignOperation::Upload;
-        // Fetch derives the signed Content-Length from the selected File.
-        upload.headers.remove("content-length");
-        tx.commit().await?;
-        Ok(PrepareAssetResponse::Pending {
-            asset_id: asset.uuid,
-            upload_id,
-            upload,
-            catalog,
-        })
-    }
-
-    pub(crate) async fn commit_asset(
-        &self,
-        asset_id: Uuid,
-        upload_id: Uuid,
-        actor: &str,
-    ) -> Result<PublishedAsset, AppError> {
-        let mut db = self.db.clone();
-        let mut tx = db.transaction().await?;
-        lock_asset(&mut tx, asset_id).await?;
-        let asset = load_asset(&mut tx, asset_id).await?;
-        verify_upload_owner(&asset, actor)?;
-        if asset.upload_id != Some(upload_id) {
-            return Err(AppError::AssetConflict);
-        }
-        if asset.published_at.is_some() {
-            let published = published_asset(&mut tx, asset).await?;
-            tx.commit().await?;
-            return Ok(published);
-        }
-        let staging = owned_staging_catalog(&mut tx, &asset)
-            .await?
-            .unwrap_or_else(|| legacy_staging_object(&asset));
-        tx.commit().await?;
-        self.finalize_asset(asset, Some(staging)).await
-    }
-
-    pub(crate) async fn cancel_asset(
-        &self,
-        name: &str,
-        version: u64,
-        actor: &str,
-    ) -> Result<(), AppError> {
-        validate_version(name, version)?;
-        let mut db = self.db.clone();
-        let mut tx = db.transaction().await?;
-        let table = tx.schema().table_for(Asset::id()).name.replace('`', "``");
-        // Serialize cancellation with both reservation and publication.
-        toasty::sql::query(format!(
-            "SELECT id FROM `{table}` WHERE name = ? AND version = ? FOR UPDATE"
-        ))
-        .bind(name)
-        .bind(version)
-        .column_types([toasty::stmt::Type::U64])
-        .exec(&mut tx)
-        .await?;
-        let asset = Asset::filter_by_name_and_version(name, version)
-            .first()
-            .exec(&mut tx)
-            .await?;
-        let mut staging = None;
-        if let Some(asset) = &asset {
-            if asset.published_at.is_some() {
-                return Err(AppError::AssetConflict);
-            }
-            verify_upload_owner(asset, actor)?;
-            Asset::filter_by_id(asset.id).delete().exec(&mut tx).await?;
-            staging = delete_owned_staging_catalog(&mut tx, asset).await?;
-        }
-        tx.commit().await?;
-
-        if let Some((asset, config)) = asset.zip(self.config.storage.as_ref())
-            && asset.upload_id.is_some()
-        {
-            let staging = staging.unwrap_or_else(|| legacy_staging_object(&asset));
-            self.remove_staged_upload(config, &staging).await;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn import_asset(
-        &self,
-        name: String,
-        version: u64,
-        request: ImportAssetRequest,
-        actor: &str,
-    ) -> Result<PublishedAsset, AppError> {
-        let version = AssetVersion::new(name, version, request.sha256, request.format)?;
-        validate_relative_path(&request.source_key)?;
-        let config = self.asset_storage()?;
-        let import = config
-            .asset_import_prefix
-            .as_deref()
-            .ok_or_else(|| AppError::InvalidRequest("asset import is not configured".into()))?;
-        let key = format!("/{}/{}", import.trim_matches('/'), request.source_key);
-        let source_url = config.object_url(&key)?;
-        if source_url.len() > 750 {
-            return Err(AppError::InvalidRequest(
-                "asset source URL is too long".into(),
-            ));
-        }
-        let asset = if let Some(asset) =
-            Asset::filter_by_name_and_version(&version.name, version.version)
-                .first()
-                .exec(&mut self.db.clone())
-                .await?
-        {
-            version.verify_metadata(&asset)?;
-            asset
-        } else {
-            let mut source = Catalog::new(Uuid::nil(), &key, &source_url, 0, &version.format);
-            let size = self.asset_object_length(config, &source).await?;
-            validate_size(size)?;
-            // Import requests identify expected bytes, but do not declare their size.
-            // Verify the source before reserving a length for subsequent retries.
-            source.size = size;
-            self.verify_asset_object(config, &source, &version.sha256)
-                .await?;
-            let mut db = self.db.clone();
-            let mut tx = db.transaction().await?;
-            let asset = Self::reserve_asset(
-                &mut tx,
-                &version,
-                Uuid::new_v4(),
-                None,
-                source_url.clone(),
-                size,
-                actor,
-            )
-            .await?;
-            tx.commit().await?;
-            asset
-        };
-        if asset.published_at.is_some() {
-            return published_asset(&mut self.db.clone(), asset).await;
-        }
-        verify_upload_owner(&asset, actor)?;
-        if asset.upload_id.is_some() || asset.source_url != source_url {
-            return Err(AppError::AssetConflict);
-        }
-        self.finalize_asset(asset, None).await
-    }
-
-    pub(crate) async fn download_asset(&self, asset_id: Uuid) -> Result<AssetTransfer, AppError> {
-        let mut db = self.db.clone();
-        let asset = load_asset(&mut db, asset_id).await?;
-        let catalog = published_catalog(&mut db, &asset).await?;
-        let config = self.asset_storage()?;
-        let operation = PresignOperation::DownloadAttachment {
-            filename: asset.name.clone(),
-        };
-        self.asset_transfer(config, asset, catalog, operation, config.presign_ttl)
-    }
-
-    pub(crate) async fn presign_job_asset(
-        &self,
-        request: PresignJobAssetRequest,
-    ) -> Result<AssetTransfer, AppError>
-    where
-        S: GraphStore<Uuid, G = DAG> + Clone,
-        S::load(..): Send,
-        S::Err: Send + Sync + 'static,
-    {
-        let PresignJobAssetRequest {
-            job_id,
-            agent_id,
-            filename,
-        } = request;
-        validate_relative_path(&filename)?;
-        let mut db = self.db.clone();
-        let job = Job::filter_by_uuid(job_id)
-            .first()
-            .exec(&mut db)
-            .await?
-            .ok_or(AppError::JobNotFound(job_id))?;
-        Self::validate_job_claim(&job, agent_id)?;
-        let node_run = super::job::job_source(&job, &mut db).await?;
-        let graph = self
-            .read_graph(node_run.graph_id, Some(node_run.version))
-            .await?;
-        let node = graph
-            .node(node_run.node_id)
-            .ok_or(AppError::NodeNotFound(node_run.node_id))?;
-        let reference = node
-            .data
-            .assets
-            .iter()
-            .find(|asset| asset.asset_name == filename)
-            .ok_or(AppError::ArtifactNotFound(filename))?;
-        let asset = load_asset(&mut db, reference.asset_id).await?;
-        let catalog = published_catalog(&mut db, &asset).await?;
-        let config = self.asset_storage()?;
-        let current = Job::filter_by_uuid(job_id)
-            .first()
-            .exec(&mut db)
-            .await?
-            .ok_or(AppError::JobNotFound(job_id))?;
-        Self::validate_job_claim(&current, agent_id)?;
-        let ttl = current
-            .expired_at
-            .and_then(|expiry| active_grant_ttl(Timestamp::now(), expiry))
-            .ok_or(AppError::JobConflict(job_id))?;
-        self.asset_transfer(
-            config,
-            asset,
-            catalog,
-            PresignOperation::Download,
-            ttl.min(config.presign_ttl),
-        )
-    }
-
     async fn reserve_asset(
         tx: &mut Transaction<'_>,
         version: &AssetVersion,
@@ -955,21 +663,21 @@ impl<S> App<S> {
         catalog: Catalog,
         operation: PresignOperation,
         ttl: Duration,
-    ) -> Result<AssetTransfer, AppError> {
+    ) -> Result<AssetGrant, AppError> {
         let storage = config.object_storage(self.db.clone())?;
         let mut presigned = storage
             .presign_catalog(&catalog, operation, ttl)
             .map_err(|error| AppError::Storage(Box::new(error)))?;
         presigned.operation = PresignOperation::Download;
-        Ok(AssetTransfer {
-            asset_id: asset.uuid,
-            sha256: digest_string(&asset.sha256),
-            transfer: Transfer {
+        Ok((
+            asset.uuid,
+            digest_string(&asset.sha256),
+            Transfer {
                 catalog,
                 presigned,
                 multipart: config.multipart_enabled && storage.supports_multipart(),
             },
-        })
+        ))
     }
 }
 
@@ -1025,6 +733,399 @@ async fn asset_storage_request(signature: PresignedUrl) -> Result<reqwest::Respo
 fn storage_transport_error(error: reqwest::Error) -> AppError {
     tracing::warn!(error = %error.without_url(), "asset storage request failed");
     AppError::StorageUnavailable
+}
+
+impl<S> v1::AssetService for App<S>
+where
+    S: GraphStore<Uuid, G = DAG> + Clone + Send + Sync + 'static,
+    S::load(..): Send,
+    S::Err: Send + Sync + 'static,
+{
+    async fn list_assets<'a>(
+        &'a self,
+        _: RequestContext,
+        request: ServiceRequest<'_, v1::ListAssetsRequest>,
+    ) -> ServiceResult<impl Encodable<v1::ListAssetsResponse> + Send + use<'a, S>> {
+        let page = page(request.before, request.limit)?;
+        let mut db = self.db.clone();
+        let mut query = Asset::filter(Asset::fields().published_at().is_some());
+        if let Some(name) = request.name {
+            query = query.filter(Asset::fields().name().eq(name));
+        }
+        if let Some(before) = page.before() {
+            query = query.filter(Asset::fields().id().lt(before));
+        }
+        let rows = query
+            .order_by(Asset::fields().id().desc())
+            .limit(page.limit() + 1)
+            .exec(&mut db)
+            .await
+            .map_err(AppError::from)?;
+        let page = Page::new(rows, page.limit(), |asset| asset.id);
+        Response::ok(v1::ListAssetsResponse {
+            items: page
+                .items
+                .into_iter()
+                .map(asset_descriptor)
+                .collect::<Result<_, _>>()?,
+            next_cursor: page.next_cursor,
+            ..Default::default()
+        })
+    }
+
+    async fn read_asset<'a>(
+        &'a self,
+        _: RequestContext,
+        request: ServiceRequest<'_, v1::ReadAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::ReadAssetResponse> + Send + use<'a, S>> {
+        let asset =
+            asset_descriptor(load_asset(&mut self.db.clone(), uuid(request.asset_id)?).await?)?;
+        Response::ok(v1::ReadAssetResponse {
+            asset_id: asset.asset_id,
+            name: asset.name,
+            version: asset.version,
+            size: asset.size,
+            format: asset.format,
+            sha256: asset.sha256,
+            created_by: asset.created_by,
+            created_at: asset.created_at,
+            published_at: asset.published_at,
+            ..Default::default()
+        })
+    }
+
+    async fn prepare_asset<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, v1::PrepareAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::PrepareAssetResponse> + Send + use<'a, S>> {
+        let request = request.to_owned_message();
+        let actor = actor(&context, "local");
+        let size = request.size;
+        validate_size(size)?;
+        let version = AssetVersion::new(
+            request.name,
+            request.version,
+            request.sha256,
+            request.format,
+        )?;
+        let config = self.asset_storage()?;
+        let asset_id = Uuid::new_v4();
+        let upload_id = Uuid::new_v4();
+        let staging = asset_key(config, &format!("asset-staging/{asset_id}/{upload_id}"));
+        let source_url = config.object_url(&staging).map_err(AppError::from)?;
+        let mut db = self.db.clone();
+        let mut tx = db.transaction().await.map_err(AppError::from)?;
+        let asset = Self::reserve_asset(
+            &mut tx,
+            &version,
+            asset_id,
+            Some(upload_id),
+            source_url,
+            size,
+            actor,
+        )
+        .await?;
+        if asset.published_at.is_some() {
+            let (asset, catalog) = published_asset(&mut tx, asset).await?;
+            tx.commit().await.map_err(AppError::from)?;
+            return Response::ok(v1::PrepareAssetResponse {
+                state: "published".into(),
+                asset_id: asset.asset_id,
+                catalog: encode::<v1::Catalog>(&catalog)?.into(),
+                name: Some(asset.name),
+                version: Some(asset.version),
+                size: Some(asset.size),
+                format: Some(asset.format),
+                sha256: Some(asset.sha256),
+                created_by: Some(asset.created_by),
+                created_at: Some(asset.created_at),
+                published_at: Some(asset.published_at),
+                ..Default::default()
+            });
+        }
+        verify_upload_owner(&asset, actor)?;
+        let upload_id = asset.upload_id.ok_or(AppError::AssetConflict)?;
+        let catalog = reserve_staging_catalog(&mut tx, &asset).await?;
+        let mut upload = self.sign_asset(
+            config,
+            &catalog,
+            PresignOperation::UploadSized { size: asset.size },
+            config.presign_ttl,
+        )?;
+        upload.operation = PresignOperation::Upload;
+        // Fetch derives the signed Content-Length from the selected File.
+        upload.headers.remove("content-length");
+        tx.commit().await.map_err(AppError::from)?;
+        Response::ok(v1::PrepareAssetResponse {
+            state: "pending".into(),
+            asset_id: asset.uuid.to_string(),
+            upload_id: Some(upload_id.to_string()),
+            upload: encode::<v1::PresignedUrl>(&upload)?.into(),
+            catalog: encode::<v1::Catalog>(&catalog)?.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn commit_asset<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, v1::CommitAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::CommitAssetResponse> + Send + use<'a, S>> {
+        let asset_id = uuid(request.asset_id)?;
+        let upload_id = uuid(request.upload_id)?;
+        let actor = actor(&context, "local");
+        let mut db = self.db.clone();
+        let mut tx = db.transaction().await.map_err(AppError::from)?;
+        lock_asset(&mut tx, asset_id).await?;
+        let asset = load_asset(&mut tx, asset_id).await?;
+        verify_upload_owner(&asset, actor)?;
+        if asset.upload_id != Some(upload_id) {
+            return Err(AppError::AssetConflict.into());
+        }
+        let (asset, catalog) = if asset.published_at.is_some() {
+            let published = published_asset(&mut tx, asset).await?;
+            tx.commit().await.map_err(AppError::from)?;
+            published
+        } else {
+            let staging = owned_staging_catalog(&mut tx, &asset)
+                .await?
+                .unwrap_or_else(|| legacy_staging_object(&asset));
+            tx.commit().await.map_err(AppError::from)?;
+            self.finalize_asset(asset, Some(staging)).await?
+        };
+        Response::ok(v1::CommitAssetResponse {
+            asset_id: asset.asset_id,
+            name: asset.name,
+            version: asset.version,
+            size: asset.size,
+            format: asset.format,
+            sha256: asset.sha256,
+            created_by: asset.created_by,
+            created_at: asset.created_at,
+            published_at: asset.published_at,
+            catalog: encode::<v1::Catalog>(&catalog)?.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn cancel_asset<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, v1::CancelAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::CancelAssetResponse> + Send + use<'a, S>> {
+        let name = request.name;
+        let version = request.version;
+        let actor = actor(&context, "local");
+        validate_version(name, version)?;
+        let mut db = self.db.clone();
+        let mut tx = db.transaction().await.map_err(AppError::from)?;
+        let table = tx.schema().table_for(Asset::id()).name.replace('`', "``");
+        // Serialize cancellation with both reservation and publication.
+        toasty::sql::query(format!(
+            "SELECT id FROM `{table}` WHERE name = ? AND version = ? FOR UPDATE"
+        ))
+        .bind(name)
+        .bind(version)
+        .column_types([toasty::stmt::Type::U64])
+        .exec(&mut tx)
+        .await
+        .map_err(AppError::from)?;
+        let asset = Asset::filter_by_name_and_version(name, version)
+            .first()
+            .exec(&mut tx)
+            .await
+            .map_err(AppError::from)?;
+        let mut staging = None;
+        if let Some(asset) = &asset {
+            if asset.published_at.is_some() {
+                return Err(AppError::AssetConflict.into());
+            }
+            verify_upload_owner(asset, actor)?;
+            Asset::filter_by_id(asset.id)
+                .delete()
+                .exec(&mut tx)
+                .await
+                .map_err(AppError::from)?;
+            staging = delete_owned_staging_catalog(&mut tx, asset).await?;
+        }
+        tx.commit().await.map_err(AppError::from)?;
+
+        if let Some((asset, config)) = asset.zip(self.config.storage.as_ref())
+            && asset.upload_id.is_some()
+        {
+            let staging = staging.unwrap_or_else(|| legacy_staging_object(&asset));
+            self.remove_staged_upload(config, &staging).await;
+        }
+        Response::ok(v1::CancelAssetResponse::default())
+    }
+
+    async fn import_asset<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, v1::ImportAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::ImportAssetResponse> + Send + use<'a, S>> {
+        let request = request.to_owned_message();
+        let actor = actor(&context, "local");
+        let source_key = &request.source_key;
+        let version = AssetVersion::new(
+            request.name,
+            request.version,
+            request.sha256,
+            request.format,
+        )?;
+        validate_relative_path(source_key).map_err(AppError::from)?;
+        let config = self.asset_storage()?;
+        let import = config
+            .asset_import_prefix
+            .as_deref()
+            .ok_or_else(|| AppError::InvalidRequest("asset import is not configured".into()))?;
+        let key = format!("/{}/{source_key}", import.trim_matches('/'));
+        let source_url = config.object_url(&key).map_err(AppError::from)?;
+        if source_url.len() > 750 {
+            return Err(AppError::InvalidRequest("asset source URL is too long".into()).into());
+        }
+        let asset = if let Some(asset) =
+            Asset::filter_by_name_and_version(&version.name, version.version)
+                .first()
+                .exec(&mut self.db.clone())
+                .await
+                .map_err(AppError::from)?
+        {
+            version.verify_metadata(&asset)?;
+            asset
+        } else {
+            let mut source = Catalog::new(Uuid::nil(), &key, &source_url, 0, &version.format);
+            let size = self.asset_object_length(config, &source).await?;
+            validate_size(size)?;
+            // Import requests identify expected bytes, but do not declare their size.
+            // Verify the source before reserving a length for subsequent retries.
+            source.size = size;
+            self.verify_asset_object(config, &source, &version.sha256)
+                .await?;
+            let mut db = self.db.clone();
+            let mut tx = db.transaction().await.map_err(AppError::from)?;
+            let asset = Self::reserve_asset(
+                &mut tx,
+                &version,
+                Uuid::new_v4(),
+                None,
+                source_url.clone(),
+                size,
+                actor,
+            )
+            .await?;
+            tx.commit().await.map_err(AppError::from)?;
+            asset
+        };
+        let (asset, catalog) = if asset.published_at.is_some() {
+            published_asset(&mut self.db.clone(), asset).await?
+        } else {
+            verify_upload_owner(&asset, actor)?;
+            if asset.upload_id.is_some() || asset.source_url != source_url {
+                return Err(AppError::AssetConflict.into());
+            }
+            self.finalize_asset(asset, None).await?
+        };
+        Response::ok(v1::ImportAssetResponse {
+            asset_id: asset.asset_id,
+            name: asset.name,
+            version: asset.version,
+            size: asset.size,
+            format: asset.format,
+            sha256: asset.sha256,
+            created_by: asset.created_by,
+            created_at: asset.created_at,
+            published_at: asset.published_at,
+            catalog: encode::<v1::Catalog>(&catalog)?.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn download_asset<'a>(
+        &'a self,
+        _: RequestContext,
+        request: ServiceRequest<'_, v1::DownloadAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::DownloadAssetResponse> + Send + use<'a, S>> {
+        let mut db = self.db.clone();
+        let asset = load_asset(&mut db, uuid(request.asset_id)?).await?;
+        let catalog = published_catalog(&mut db, &asset).await?;
+        let config = self.asset_storage()?;
+        let operation = PresignOperation::DownloadAttachment {
+            filename: asset.name.clone(),
+        };
+        let (asset_id, sha256, transfer) =
+            self.asset_transfer(config, asset, catalog, operation, config.presign_ttl)?;
+        Response::ok(v1::DownloadAssetResponse {
+            asset_id: asset_id.to_string(),
+            sha256,
+            catalog: encode::<v1::Catalog>(&transfer.catalog)?.into(),
+            presigned: encode::<v1::PresignedUrl>(&transfer.presigned)?.into(),
+            multipart: transfer.multipart,
+            ..Default::default()
+        })
+    }
+
+    async fn presign_job_asset<'a>(
+        &'a self,
+        _: RequestContext,
+        request: ServiceRequest<'_, v1::PresignJobAssetRequest>,
+    ) -> ServiceResult<impl Encodable<v1::PresignJobAssetResponse> + Send + use<'a, S>> {
+        let job_id = uuid(request.job_id)?;
+        let agent_id = uuid(request.agent_id)?;
+        let filename = request.filename;
+        validate_relative_path(filename).map_err(AppError::from)?;
+        let mut db = self.db.clone();
+        let job = Job::filter_by_uuid(job_id)
+            .first()
+            .exec(&mut db)
+            .await
+            .map_err(AppError::from)?
+            .ok_or(AppError::JobNotFound(job_id))?;
+        Self::validate_job_claim(&job, agent_id)?;
+        let node_run = super::job::job_source(&job, &mut db).await?;
+        let graph = self
+            .read_graph(node_run.graph_id, Some(node_run.version))
+            .await?;
+        let node = graph
+            .node(node_run.node_id)
+            .ok_or(AppError::NodeNotFound(node_run.node_id))?;
+        let reference = node
+            .data
+            .assets
+            .iter()
+            .find(|asset| asset.asset_name == filename)
+            .ok_or_else(|| AppError::ArtifactNotFound(filename.to_owned()))?;
+        let asset = load_asset(&mut db, reference.asset_id).await?;
+        let catalog = published_catalog(&mut db, &asset).await?;
+        let config = self.asset_storage()?;
+        let current = Job::filter_by_uuid(job_id)
+            .first()
+            .exec(&mut db)
+            .await
+            .map_err(AppError::from)?
+            .ok_or(AppError::JobNotFound(job_id))?;
+        Self::validate_job_claim(&current, agent_id)?;
+        let ttl = current
+            .expired_at
+            .and_then(|expiry| active_grant_ttl(Timestamp::now(), expiry))
+            .ok_or(AppError::JobConflict(job_id))?;
+        let (asset_id, sha256, transfer) = self.asset_transfer(
+            config,
+            asset,
+            catalog,
+            PresignOperation::Download,
+            ttl.min(config.presign_ttl),
+        )?;
+        Response::ok(v1::PresignJobAssetResponse {
+            asset_id: asset_id.to_string(),
+            sha256,
+            catalog: encode::<v1::Catalog>(&transfer.catalog)?.into(),
+            presigned: encode::<v1::PresignedUrl>(&transfer.presigned)?.into(),
+            multipart: transfer.multipart,
+            ..Default::default()
+        })
+    }
 }
 
 #[cfg(test)]

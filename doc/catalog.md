@@ -184,8 +184,9 @@ be resolved before upgrading; the migrations fail instead of merging identities
 or discarding records.
 
 The server constructs job-specific keys from the claimed job and filename. Directory
-manifest types live in `catalog::directory`, and job artifact request/response
-types live in `server::api::job`. The catalog crate contains metadata,
+manifest types live in `catalog::directory`. The
+[protobuf schema](../crates/api/proto/rayflow/v1/rayflow.proto) defines job
+artifact requests and responses. The catalog crate contains metadata,
 provider signing contracts, and generic relative-path validation in
 `catalog::path`; it does not depend on job transfer payloads.
 
@@ -371,14 +372,14 @@ so editing a draft to use another version affects jobs on the new graph.
 
 | Endpoint | Operation |
 | --- | --- |
-| `GET /api/v1/assets` | List published asset versions. |
-| `GET /api/v1/assets/{asset_id}` | Read an exact published version. |
-| `POST /api/v1/assets/prepare` | Reserve an upload with `name`, `version`, `size`, `format`, and hex `sha256`. |
-| `POST /api/v1/assets/{asset_id}/commit` | Verify and publish the staged object selected by `upload_id`. |
-| `POST /api/v1/assets/{name}/versions/{version}/cancel` | Discard a pending version reserved by the calling user. |
-| `POST /api/v1/assets/{name}/versions/{version}/import` | Publish an existing object using `source_key`, `format`, and hex `sha256`. |
-| `POST /api/v1/assets/{asset_id}/download` | Presign a named attachment for the published object. |
-| `POST /api/v1/job/asset/presign` | Presign a job asset selected by `job_id`, `agent_id`, and declared `filename`. |
+| `POST /api/v1/rayflow.v1.AssetService/ListAssets` | List published asset versions. |
+| `POST /api/v1/rayflow.v1.AssetService/ReadAsset` | Read an exact published version. |
+| `POST /api/v1/rayflow.v1.AssetService/PrepareAsset` | Reserve an upload with `name`, `version`, `size`, `format`, and hex `sha256`. |
+| `POST /api/v1/rayflow.v1.AssetService/CommitAsset` | Verify and publish the staged object selected by `upload_id`. |
+| `POST /api/v1/rayflow.v1.AssetService/CancelAsset` | Discard a pending version reserved by the calling user. |
+| `POST /api/v1/rayflow.v1.AssetService/ImportAsset` | Publish an existing object using `source_key`, `format`, and hex `sha256`. |
+| `POST /api/v1/rayflow.v1.AssetService/DownloadAsset` | Presign a named attachment for the published object. |
+| `POST /api/v1/rayflow.v1.AssetService/PresignJobAsset` | Presign a job asset selected by `job_id`, `agent_id`, and declared `filename`. |
 
 A pending prepare response includes `state: "pending"`, `asset_id`,
 `upload_id`, the `upload` grant, and the staging object's `catalog`.
@@ -413,15 +414,15 @@ Agents do not submit storage keys.
 
 | Endpoint | Request | Result |
 | --- | --- | --- |
-| `POST /api/v1/job/result/prepare` | `job_id`, `agent_id`, `size` | `catalog_uuid`, `catalog`, `presigned`, and `multipart` |
-| `POST /api/v1/job/result/commit` | `job_id`, `agent_id`, `catalog_uuid` | `catalog_uuid` and the acknowledged `catalog` |
-| `POST /api/v1/job/output/prepare` | `job_id`, `agent_id`, `filename`, `size`, `format` | `catalog_uuid`, `catalog`, `presigned`, and `multipart` |
-| `POST /api/v1/job/output/commit` | `job_id`, `agent_id`, `filename`, `catalog_uuid` | Published `file_uuid` and the acknowledged `catalog` |
-| `POST /api/v1/job/output/multipart/create` | `job_id`, `agent_id`, `filename`, `size`, `format` | Creates the catalog and returns a multipart-create signature |
-| `POST /api/v1/job/output/multipart/upload` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id`, `part_number` | Returns an upload-part signature |
-| `POST /api/v1/job/output/multipart/complete` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id` | Returns a multipart-complete signature |
-| `POST /api/v1/job/output/multipart/abort` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id` | Returns a multipart-abort signature |
-| `POST /api/v1/job/input/presign` | `job_id`, `agent_id`, `filename` | `catalog`, `presigned`, and `multipart` |
+| `POST /api/v1/rayflow.v1.JobService/PrepareJobArtifact` | `job_id`, `agent_id`, `size` | `catalog_uuid`, `catalog`, `presigned`, and `multipart` |
+| `POST /api/v1/rayflow.v1.JobService/CommitJobArtifact` | `job_id`, `agent_id`, `catalog_uuid` | `catalog_uuid` and the acknowledged `catalog` |
+| `POST /api/v1/rayflow.v1.JobService/PrepareOutput` | `job_id`, `agent_id`, `filename`, `size`, `format` | `catalog_uuid`, `catalog`, `presigned`, and `multipart` |
+| `POST /api/v1/rayflow.v1.JobService/CommitOutput` | `job_id`, `agent_id`, `filename`, `catalog_uuid` | Published `file_uuid` and the acknowledged `catalog` |
+| `POST /api/v1/rayflow.v1.JobService/CreateMultipartOutput` | `job_id`, `agent_id`, `filename`, `size`, `format` | Creates the catalog and returns a multipart-create signature |
+| `POST /api/v1/rayflow.v1.JobService/UploadMultipartOutput` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id`, `part_number` | Returns an upload-part signature |
+| `POST /api/v1/rayflow.v1.JobService/CompleteMultipartOutput` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id` | Returns a multipart-complete signature |
+| `POST /api/v1/rayflow.v1.JobService/AbortMultipartOutput` | `job_id`, `agent_id`, `filename`, `catalog_uuid`, `upload_id` | Returns a multipart-abort signature |
+| `POST /api/v1/rayflow.v1.JobService/PresignInput` | `job_id`, `agent_id`, `filename` | `catalog`, `presigned`, and `multipart` |
 
 The server validates the active job claim, checks the declared input or output,
 and derives the producer node run for input downloads. Upload state and transfer
@@ -429,14 +430,14 @@ markers are persisted in the job filesystem. Files larger than the agent's
 `multipart_threshold` setting use multipart upload and ranged GET requests;
 smaller files use ordinary presigned HTTP PUT and GET requests. The default
 threshold is 64 MiB. Multipart
-completion must succeed before `/job/output/commit` marks the catalog uploaded.
+completion must succeed before `JobService/CommitOutput` marks the catalog uploaded.
 
 The agent uploads `result.json` and `usage.json` as `application/json` at
 `/<prefix>/jobs/<job_uuid>/<filename>`. Their catalog associations are keyed by
 job and filename in `job_artifact`, independently of declared outputs.
 Migration 24 introduced this layout and retained existing result associations
-under `result.json`. Both `/job/result/prepare` and
-`/job/result/commit` accept `filename`, which defaults to `result.json` for older
+under `result.json`. Both `JobService/PrepareJobArtifact` and
+`JobService/CommitJobArtifact` accept `filename`, which defaults to `result.json` for older
 agents. The assigned agent may use either filename after the lease expires or
 the scheduler clears active ownership.
 For a terminal job with a cleared claim and no recorded result owner, prepare
@@ -462,7 +463,7 @@ servers. When upgrading from a release that supports both `result.json` and
 returns catalog records with commit acknowledgments.
 
 The console reads committed archives through
-`GET /api/v1/runs/{run_id}/node-runs/{node_run_id}/artifacts/{filename}`.
+`POST /api/v1/rayflow.v1.RunService/PresignJobArtifact`.
 The response has top-level `operation`, `url`, `headers`, `expires_at`, and
 `catalog`. An unavailable archive returns JSON `null`.
 

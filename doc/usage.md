@@ -71,8 +71,8 @@ still stop the migration before it removes the numeric references; repair those
 references explicitly and retry.
 
 Migration 23 adds durable ownership and catalog associations for job result
-uploads. Apply it before starting servers that expose `/job/result/prepare`
-and `/job/result/commit`.
+uploads. Apply it before starting servers that expose
+`JobService/PrepareJobArtifact` and `JobService/CommitJobArtifact`.
 
 Migration 26 names existing node configs `default` and allows additional
 named configs for each node version while preserving job references.
@@ -486,21 +486,32 @@ location /api/v1/ {
 Use HTTPS for deployments beyond localhost; the editor generates UUIDs with
 the browser's secure-context `crypto.randomUUID()` API.
 
-## HTTP API
+## ConnectRPC API
 
-Application operations return errors with an HTTP status and a JSON body:
+Use the base URL ending in `/api/v1` with the
+[protobuf schema](../crates/api/proto/rayflow/v1/rayflow.proto). Send
+`Connect-Protocol-Version: 1` and `Content-Type: application/proto` or
+`application/json`. Each procedure has a generated request and response type.
+With ProtoJSON, send `{}` for a request with no fields and decimal strings
+for 64-bit integers. Successful calls return HTTP 200. An empty response
+message appears as `{}` in ProtoJSON.
+
+Rust services and clients are generated at build time with
+`connectrpc-build`. Run `npm --prefix ui run generate:rpc` after changing the
+schema to regenerate the browser client definitions. Both commands use
+`protoc`.
+
+Connect errors carry a protocol code and a human-readable message.
 
 ```json
 {
-  "error_code": "RAYFLOW_RUN_NOT_FOUND",
-  "error": "run not found: 00000000-0000-0000-0000-000000000001"
+  "code": "not_found",
+  "message": "run not found: 00000000-0000-0000-0000-000000000001"
 }
 ```
 
-`error_code` is the stable business identifier; use it to decide how to handle
-an error. `error` is the human-readable message and may include resource IDs or
-validation details. Existing clients can keep displaying `error`. The status
-and code also reflect errors wrapped by storage, runtime, or scheduler adapters.
+For application errors, use the `Rayflow-Error-Code` response header to
+distinguish business errors that share a Connect code.
 
 | HTTP status | Business error codes |
 | --- | --- |
@@ -514,8 +525,8 @@ and code also reflect errors wrapped by storage, runtime, or scheduler adapters.
 | `503 Service Unavailable` | `RAYFLOW_STORAGE_UNAVAILABLE`, `RAYFLOW_STORAGE_CREDENTIALS_EXPIRED` |
 
 The lease errors above indicate invalid or missing persisted job configuration.
-Rust consumers can inspect `AppError::status_code()` and `AppError::code()`;
-Axum handlers use its `IntoResponse` implementation to serialize the same mapping.
+Rust consumers calling the application directly can inspect
+`AppError::status_code()` and `AppError::code()`.
 
 The service endpoints are:
 
@@ -524,38 +535,38 @@ The service endpoints are:
 | `GET` | `/` | Embedded UI, or `rayflow` without `embed-ui`. |
 | `GET` | `/health`, `/api/v1/health` | Liveness probe; returns `ok`. |
 | `GET` | `/metrics` | Prometheus text metrics for the server process. |
-| `GET` | `/api/v1/graphs` | List published graph versions; optional `graph_id` filter. |
-| `GET` | `/api/v1/graphs/{graph_id}` | Read a published graph; optional exact `version`, otherwise latest. |
-| `GET` | `/api/v1/graphs/{graph_id}/diff` | Compare exact published `from_version` and `version` values. Set `from_graph_id` to use a base version from another workflow. |
-| `GET` | `/api/v1/graphs/{graph_id}/shared-nodes` | List shared restart node UUIDs between exact published `from_version` and newer `version`. |
-| `GET` | `/api/v1/graph_drafts` | List editable DAGs. |
-| `GET` | `/api/v1/runs` | List runs; optional `graph_id` filter. |
-| `GET` | `/api/v1/runs/{run_id}` | Inspect the exact run UUID, its state, and its pinned graph. |
-| `POST` | `/api/v1/runs/start` | Start a run with `data_id`, `graph_id`, optional `nodes`, and optional `annotations`. |
-| `POST` | `/api/v1/runs/rerun` | Rerun one node; body has `data_id`, `graph_id`, and `node`. |
-| `POST` | `/api/v1/runs/upgrade` | Upgrade an existing run; body has `data_id`, `graph_id`, the newer published `version`, and a `node` selected from the shared nodes. |
-| `POST` | `/api/v1/runs/resume` | Resume one pending node; body has `data_id`, `graph_id`, and `node`. |
-| `GET` | `/api/v1/runs/graph_state` | Read state with `data_id` and `graph_id` query parameters. |
-| `GET` | `/api/v1/graphs/{graph_id}/draft` | Read the editable graph draft. |
-| `PUT` | `/api/v1/graphs/{graph_id}/draft` | Create or replace the draft. |
-| `POST` | `/api/v1/graphs/{graph_id}/publish` | Validate and publish the draft as the next graph version. |
-| `POST` | `/api/v1/task_events` | Emit an event for an existing task; body has `task_id` and `event`. |
-| `GET` | `/api/v1/jobs` | List jobs; optional `status`, `agent_id`, and `run_id` filters. |
-| `GET` | `/api/v1/agents` | List agent instances; optional `online=true` or `online=false`. |
-| `POST` | `/api/v1/jobs/poll` | Long-poll and claim jobs that fit an agent's resources. |
-| `POST` | `/api/v1/job/cancel` | Cancel a claimed job. |
-| `POST` | `/api/v1/job/yield` | Yield a claimed job and defer the node. |
-| `POST` | `/api/v1/job/succeed` | Complete a claimed job successfully. |
-| `POST` | `/api/v1/job/fail` | Report a claimed job failure. |
-| `POST` | `/api/v1/job/terminate` | Terminate a claimed job. |
-| `POST` | `/api/v1/job/result/prepare` | Prepare a job's result catalog and return its upload signature; body has `job_id`, `agent_id`, and `size`. |
-| `POST` | `/api/v1/job/result/commit` | Acknowledge the uploaded result and return `catalog_uuid` and `catalog`. |
-| `POST` | `/api/v1/job/output/prepare` | Create or reset an output catalog and return its upload signature. |
-| `POST` | `/api/v1/job/output/commit` | Acknowledge the output and return the published `file_uuid` and `catalog`. |
-| `POST` | `/api/v1/job/input/presign` | Return a signed download URL for a declared input. |
-| `POST` | `/api/v1/runs/{run_id}/files/download` | Return a signed download URL for a succeeded declared input or output. |
-| `GET` | `/api/v1/runs/{run_id}/node-runs/{node_run_id}/artifacts/{filename}` | Return a signed download URL for `result.json` or `usage.json`. |
-| `POST` | `/api/v1/users/resolve` | Resolve valid audit user IDs to display names for the console. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/ListGraphs` | List published graph versions; optional `graph_id` filter. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/ReadGraph` | Read a published graph; optional exact `version`, otherwise latest. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/CompareGraphs` | Compare exact published `from_version` and `version` values. Set `from_graph_id` to use a base version from another workflow. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/SharedGraphNodes` | List shared restart node UUIDs between exact published `from_version` and newer `version`. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/ListDrafts` | List editable DAGs. |
+| `POST` | `/api/v1/rayflow.v1.RunService/ListRuns` | List runs; optional `graph_id` filter. |
+| `POST` | `/api/v1/rayflow.v1.RunService/InspectRun` | Inspect the exact run UUID, its state, and its pinned graph. |
+| `POST` | `/api/v1/rayflow.v1.RunService/StartRun` | Start a run with `data_id`, `graph_id`, optional `nodes`, and optional `annotations`. |
+| `POST` | `/api/v1/rayflow.v1.RunService/RerunRun` | Rerun one node; body has `data_id`, `graph_id`, and `node`. |
+| `POST` | `/api/v1/rayflow.v1.RunService/UpgradeRun` | Upgrade an existing run; body has `data_id`, `graph_id`, the newer published `version`, and a `node` selected from the shared nodes. |
+| `POST` | `/api/v1/rayflow.v1.RunService/ResumeRun` | Resume one pending node; body has `data_id`, `graph_id`, and `node`. |
+| `POST` | `/api/v1/rayflow.v1.RunService/GetGraphState` | Read state with `data_id` and `graph_id`. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/ReadGraphDraft` | Read the editable graph draft. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/WriteGraphDraft` | Create or replace the draft. |
+| `POST` | `/api/v1/rayflow.v1.GraphService/PublishGraphDraft` | Validate and publish the draft as the next graph version. |
+| `POST` | `/api/v1/rayflow.v1.JobService/EmitTaskEvent` | Emit an event for an existing task; body has `task_id` and `event`. |
+| `POST` | `/api/v1/rayflow.v1.JobService/ListJobs` | List jobs; optional `status`, `agent_id`, and `run_id` filters. |
+| `POST` | `/api/v1/rayflow.v1.AgentService/ListAgents` | List agent instances; optional `online=true` or `online=false`. |
+| `POST` | `/api/v1/rayflow.v1.JobService/PollJobs` | Long-poll and claim jobs that fit an agent's resources. |
+| `POST` | `/api/v1/rayflow.v1.JobService/CancelJob` | Cancel a claimed job. |
+| `POST` | `/api/v1/rayflow.v1.JobService/YieldJob` | Yield a claimed job and defer the node. |
+| `POST` | `/api/v1/rayflow.v1.JobService/SucceedJob` | Complete a claimed job successfully. |
+| `POST` | `/api/v1/rayflow.v1.JobService/FailJob` | Report a claimed job failure. |
+| `POST` | `/api/v1/rayflow.v1.JobService/TerminateJob` | Terminate a claimed job. |
+| `POST` | `/api/v1/rayflow.v1.JobService/PrepareJobArtifact` | Prepare a job's result catalog and return its upload signature; body has `job_id`, `agent_id`, and `size`. |
+| `POST` | `/api/v1/rayflow.v1.JobService/CommitJobArtifact` | Acknowledge the uploaded result and return `catalog_uuid` and `catalog`. |
+| `POST` | `/api/v1/rayflow.v1.JobService/PrepareOutput` | Create or reset an output catalog and return its upload signature. |
+| `POST` | `/api/v1/rayflow.v1.JobService/CommitOutput` | Acknowledge the output and return the published `file_uuid` and `catalog`. |
+| `POST` | `/api/v1/rayflow.v1.JobService/PresignInput` | Return a signed download URL for a declared input. |
+| `POST` | `/api/v1/rayflow.v1.RunService/DownloadRunFile` | Return a signed download URL for a succeeded declared input or output. |
+| `POST` | `/api/v1/rayflow.v1.RunService/PresignJobArtifact` | Return a signed download URL for `result.json` or `usage.json`. |
+| `POST` | `/api/v1/rayflow.v1.UserService/ResolveUsers` | Resolve valid audit user IDs to display names for the console. |
 
 The server exports `rayflow_http_requests_total` and
 `rayflow_http_request_duration_seconds`, labeled by HTTP method, matched route
@@ -569,19 +580,20 @@ including its query string, and include any returned headers. There is no
 Rayflow `/files/content` proxy route; the server does not stream the object
 itself.
 
-Run commands and task events return `202 Accepted` with the appended entry ID.
+Run commands and task events return the appended entry ID.
 In Runtime, click **Upgrade** on a run or its detail page. Select a newer
 published version and an eligible shared restart node, then confirm. The UI
 uses the graph's shared-node calculation and the same node-state rules as rerun.
 Every node is shared when both versions have the same graph structure. If there
 is a unique fork point, its upstream ancestors are shared.
-To upgrade a run, send `POST /api/v1/runs/upgrade` with a body such as:
+The request for `RunService/UpgradeRun` includes the new graph
+version and the shared restart node.
 
 ```json
 {
   "data_id": "30000000-0000-4000-8000-000000000001",
   "graph_id": "10000000-0000-4000-8000-000000000001",
-  "version": 2,
+  "version": "2",
   "node": "60000000-0000-4000-8000-000000000003"
 }
 ```
@@ -595,7 +607,7 @@ plus the selected node's records from earlier revisions, are marked
 `ineffective = 1`. Their historical statuses remain available, but
 their results cannot satisfy dependencies until those nodes run again. New node
 runs default to `ineffective = 0`. Ancestors and other branches remain unchanged.
-`GET /api/v1/runs/graph_state` and the state in `GET /api/v1/runs/{run_id}` include only effective
+`POST /api/v1/rayflow.v1.RunService/GetGraphState` and the state in `POST /api/v1/rayflow.v1.RunService/InspectRun` include only effective
 node runs, choosing each node's latest effective revision at or before the run's
 current revision. Invalidated history remains stored but is omitted from graph state.
 `node_run.version`
@@ -604,9 +616,9 @@ If the node is not shared or the shared
 set is empty, the command records `RAYFLOW_INVALID_UPGRADE_NODE` and leaves the
 run unchanged. Ordinary rerun continues using the existing graph version.
 
-Successful job actions return `204 No Content`. Claim conflicts and terminal
-state conflicts return `409 Conflict`; missing runs, tasks, or nodes return
-`404 Not Found`.
+Successful job actions return an empty message. Claim conflicts and terminal
+state conflicts return `aborted` (HTTP 409). Missing runs, tasks, or nodes
+return `not_found` (HTTP 404).
 
 Collection endpoints return `{ "items": [...], "next_cursor": null }` and
 accept `limit` (default 50, range 1–200) and `before` (a numeric row ID). Results
@@ -622,7 +634,7 @@ older payloads that omit them are read with default values.
 Run detail returns `{ "run": ..., "graph": ..., "node_runs": [...] }`.
 The `run` record contains the run UUID, data ID, graph/version, and revision;
 `node_runs` contains effective node-run records joined with their graph nodes.
-`GET /runs/{run_id}/node-runs/{node_run_id}/artifacts/{filename}` signs
+`RunService/PresignJobArtifact` signs
 `result.json` or `usage.json` from the latest job for the specified node-run
 UUID. The response contains top-level `url`, `operation`, `headers`,
 `expires_at`, and the complete `catalog` after the upload is committed,
@@ -635,13 +647,13 @@ its scheme, host, and port.
 To start a run with annotations, pass a map of string keys to string values.
 
 ```sh
-curl -X POST http://127.0.0.1:8080/api/v1/runs/start \
-  -H 'content-type: application/json' \
+curl http://127.0.0.1:8080/api/v1/rayflow.v1.RunService/StartRun \
+  -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' \
   -d '{
-    "data_id": "00000000-0000-0000-0000-000000000001",
-    "graph_id": "00000001-0000-0000-0000-000000000000",
+    "dataId": "00000000-0000-0000-0000-000000000001",
+    "graphId": "00000001-0000-0000-0000-000000000000",
     "nodes": [],
-    "annotations": {"dataset": "filetest"}
+    "annotations": {"values": {"dataset": "filetest"}}
   }'
 ```
 
@@ -652,17 +664,16 @@ edges, and each node's current state.
 
 ### Graph drafts
 
-Write a complete draft with `PUT /api/v1/graphs/{graph_id}/draft`:
+Send this ProtoJSON request to `GraphService/WriteGraphDraft`.
 
-```sh
-curl -X PUT http://127.0.0.1:8080/api/v1/graphs/00000001-0000-0000-0000-000000000000/draft \
-  -H 'content-type: application/json' \
-  -d '{
+```json
+{
+    "graph_id": "00000001-0000-0000-0000-000000000000",
     "actor": "editor",
     "graph": {
       "id": "00000001-0000-0000-0000-000000000000",
       "name": "example",
-      "version": 0,
+      "version": "0",
       "nodes": [{
         "id": "00000000-0000-0000-0000-000000000002",
         "name": "task",
@@ -672,28 +683,28 @@ curl -X PUT http://127.0.0.1:8080/api/v1/graphs/00000001-0000-0000-0000-00000000
       }],
       "edges": []
     }
-  }'
+}
 ```
 
-Draft reads and writes return the DAG directly. Drafts may be
-temporarily invalid while they are being edited. `POST /api/v1/graphs/{graph_id}/publish`
-accepts `{ "actor": "publisher" }`, validates the graph (including the cycle
+Draft reads and writes return the DAG in the `graph` field. Drafts may be
+temporarily invalid while they are being edited. `POST /api/v1/rayflow.v1.GraphService/PublishGraphDraft`
+accepts `graph_id` and an optional `actor`, validates the graph (including the cycle
 and single-root rules), assigns the next version, and returns the immutable
-published DAG directly. The version is the maximum published version for that
+published DAG in the `graph` field. The version is the maximum published version for that
 graph UUID plus one, starting at 1. The draft's version is ignored when allocating
 the published version. Publishing does not delete the draft.
 
 ## Long polling and claims
 
-`POST /api/v1/jobs/poll` accepts this request shape:
+`JobService/PollJobs` takes the following ProtoJSON request.
 
 ```json
 {
   "agent_id": "12345678-1234-4234-8234-123456789abc",
   "batch": 64,
-  "resources": { "cpu_cores": 4, "memory_bytes": 4294967296 },
+  "resources": { "cpu_cores": 4, "memory_bytes": "4294967296" },
   "active_jobs": [],
-  "wait_ms": 30000
+  "wait_ms": "30000"
 }
 ```
 
@@ -723,7 +734,7 @@ comes from the dispatched job’s `lease_ms` snapshot.
 Terminal job actions accept `{ "job_id": "...", "agent_id": "..." }` and append
 the corresponding job result. Repeating a terminal action does not append a
 duplicate event. A yielded job releases its claim and moves the node to
-`Pending`; `POST /api/v1/runs/resume` creates the next task.
+`Pending`; `POST /api/v1/rayflow.v1.RunService/ResumeRun` creates the next task.
 
 ### Agent instances
 
@@ -815,8 +826,8 @@ The lifecycle monitor validates and commits required outputs before reporting
 success. Pending output uploads delay completion. The manager records
 the terminal action and the server acknowledgment in `completion.json`.
 It archives the final `result.json` and `usage.json` through
-`/api/v1/job/result/prepare`, the returned presigned PUT, and
-`/api/v1/job/result/commit`. The archive uploads retry independently of job
+`/api/v1/rayflow.v1.JobService/PrepareJobArtifact`, the returned presigned PUT, and
+`/api/v1/rayflow.v1.JobService/CommitJobArtifact`. The archive uploads retry independently of job
 completion. The agent shares four concurrent archive uploads across both files
 and delays retries on failure. A server response indicating that storage is
 disabled pauses archive requests for 30 seconds. The manager writes each

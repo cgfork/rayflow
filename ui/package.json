@@ -10,12 +10,16 @@
     "dev": "vite --host 127.0.0.1",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "generate:rpc": "mkdir -p src/gen && protoc -I ../crates/api/proto --es_out=src/gen --es_opt=target=ts ../crates/api/proto/rayflow/v1/rayflow.proto"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "2.13.0",
     "@codemirror/lang-json": "^6.0.2",
     "@codemirror/language": "^6.13.1",
     "@codemirror/lint": "^6.9.8",
+    "@connectrpc/connect": "^2.4.1",
+    "@connectrpc/connect-web": "^2.4.1",
     "@lezer/highlight": "^1.2.5",
     "@noble/hashes": "^2.4.0",
     "@xyflow/react": "^12.0.0",
@@ -25,6 +29,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@bufbuild/protoc-gen-es": "2.13.0",
     "@playwright/test": "^1.51.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",

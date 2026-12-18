@@ -16,22 +16,68 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::get,
+};
+use connectrpc::{
+    ConnectError, Encodable, ErrorCode, RequestContext, Response as RpcResponse, ServiceRequest,
+    ServiceResult,
 };
 use jiff::Timestamp;
-pub use rayflow_api::auth::User;
-use rayflow_api::auth::{
-    AuthErrorBody, LoginProvider, LoginProviderKind, LoginRequest, OidcCallbackQuery,
-    ProvidersResponse,
-};
+use rayflow_api::connect::v1;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use toasty::{Db, Executor, schema::Model};
 use uuid::Uuid;
+
+/// Identity resolved from a login provider and stored in the session database.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct User {
+    pub id: String,
+    pub provider: String,
+    pub subject: String,
+    pub name: String,
+    pub email: Option<String>,
+}
+
+impl User {
+    pub fn new(provider: &str, subject: &str, name: String, email: Option<String>) -> Self {
+        let identity =
+            serde_json::to_string(&(provider, subject)).expect("identity strings serialize");
+        Self {
+            id: digest(&identity),
+            provider: provider.into(),
+            subject: subject.into(),
+            name,
+            email,
+        }
+    }
+}
+
+impl From<User> for v1::AuthUser {
+    fn from(user: User) -> Self {
+        Self {
+            id: user.id,
+            provider: user.provider,
+            subject: user.subject,
+            name: user.name,
+            email: user.email,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    state: String,
+    code: Option<String>,
+    error: Option<String>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -51,25 +97,34 @@ pub enum AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        let status = match self {
-            Self::Unauthorized | Self::InvalidLogin => StatusCode::UNAUTHORIZED,
-            Self::Forbidden => StatusCode::FORBIDDEN,
-            Self::Unavailable | Self::Configuration(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
-        };
+        let error = ConnectError::from(self);
         let mut response = (
-            status,
-            Json(AuthErrorBody {
-                error: self.to_string(),
-            }),
+            error.http_status(),
+            Json(serde_json::json!({"error": &error.message})),
         )
             .into_response();
         response
             .headers_mut()
+            .extend(error.response_headers().clone());
+        response
+    }
+}
+
+impl From<AuthError> for ConnectError {
+    fn from(error: AuthError) -> Self {
+        let code = match error {
+            AuthError::Unauthorized | AuthError::InvalidLogin => ErrorCode::Unauthenticated,
+            AuthError::Forbidden => ErrorCode::PermissionDenied,
+            AuthError::Unavailable | AuthError::Configuration(_) => ErrorCode::Unavailable,
+            AuthError::RateLimited => ErrorCode::ResourceExhausted,
+        };
+        let mut response = Self::new(code, error.to_string());
+        response
+            .response_headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        if status == StatusCode::TOO_MANY_REQUESTS {
+        if code == ErrorCode::ResourceExhausted {
             response
-                .headers_mut()
+                .response_headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         }
         response
@@ -347,17 +402,12 @@ fn browser_url_for(configured_url: &str, headers: &HeaderMap, embedded: bool) ->
     url.origin().ascii_serialization()
 }
 
-pub(crate) fn routes(auth: Option<Auth>, enabled: bool) -> Router {
+pub(crate) fn oidc_routes(state: AuthState) -> Router {
     Router::new()
-        .route("/auth/providers", get(providers))
-        .route("/auth/me", get(me))
-        .route("/auth/login", post(login))
-        .route("/auth/logout", post(logout))
         .route("/auth/oidc/login", get(oidc_login))
         .route("/auth/oidc/callback", get(oidc_callback))
-        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .layer(axum::middleware::from_fn(no_cache))
-        .with_state(AuthState { auth, enabled })
+        .with_state(state)
 }
 
 #[derive(Clone)]
@@ -387,97 +437,114 @@ async fn no_cache(request: Request, next: Next) -> Response {
     response
 }
 
-async fn providers(
-    State(state): State<AuthState>,
-    headers: HeaderMap,
-) -> Result<Json<ProvidersResponse>, AuthError> {
-    if !state.enabled {
-        return Ok(Json(ProvidersResponse {
-            enabled: false,
-            company_name: "Rayflow".into(),
-            public_url: None,
-            providers: Vec::new(),
-        }));
-    }
-    let auth = state.required()?;
-    let mut providers: Vec<_> = auth
-        .0
-        .passwords
-        .iter()
-        .map(|provider| LoginProvider {
-            id: provider.id().into(),
-            label: provider.label().into(),
-            kind: LoginProviderKind::Password,
+impl v1::AuthService for AuthState {
+    async fn get_providers<'a>(
+        &'a self,
+        context: RequestContext,
+        _request: ServiceRequest<'_, v1::GetProvidersRequest>,
+    ) -> ServiceResult<impl Encodable<v1::GetProvidersResponse> + Send + use<'a>> {
+        if !self.enabled {
+            return RpcResponse::ok(v1::GetProvidersResponse {
+                company_name: "Rayflow".into(),
+                ..Default::default()
+            });
+        }
+        let auth = self.required()?;
+        let mut providers: Vec<_> = auth
+            .0
+            .passwords
+            .iter()
+            .map(|provider| v1::LoginProvider {
+                id: provider.id().into(),
+                label: provider.label().into(),
+                kind: "password".into(),
+                ..Default::default()
+            })
+            .collect();
+        if auth.0.oidc.is_some() {
+            providers.push(v1::LoginProvider {
+                id: "oidc".into(),
+                label: "Company SSO".into(),
+                kind: "redirect".into(),
+                ..Default::default()
+            });
+        }
+        RpcResponse::ok(v1::GetProvidersResponse {
+            enabled: true,
+            company_name: auth.0.config.company_name.clone(),
+            public_url: Some(auth.browser_url(context.headers())),
+            providers,
+            ..Default::default()
         })
-        .collect();
-    if auth.0.oidc.is_some() {
-        providers.push(LoginProvider {
-            id: "oidc".into(),
-            label: "Company SSO".into(),
-            kind: LoginProviderKind::Redirect,
-        });
     }
-    Ok(Json(ProvidersResponse {
-        enabled: true,
-        company_name: auth.0.config.company_name.clone(),
-        public_url: Some(auth.browser_url(&headers)),
-        providers,
-    }))
-}
 
-async fn me(State(state): State<AuthState>, headers: HeaderMap) -> Result<Json<User>, AuthError> {
-    Ok(Json(state.required()?.user(&headers).await?))
-}
-
-async fn login(
-    State(state): State<AuthState>,
-    headers: HeaderMap,
-    Json(credentials): Json<LoginRequest>,
-) -> Result<Response, AuthError> {
-    let auth = state.required()?;
-    auth.csrf(&headers)?;
-    if credentials.username.is_empty()
-        || credentials.username.len() > 256
-        || credentials.password.is_empty()
-        || credentials.password.len() > 4096
-    {
-        return Err(AuthError::InvalidLogin);
+    async fn get_session<'a>(
+        &'a self,
+        context: RequestContext,
+        _request: ServiceRequest<'_, v1::GetSessionRequest>,
+    ) -> ServiceResult<impl Encodable<v1::GetSessionResponse> + Send + use<'a>> {
+        let user = v1::AuthUser::from(self.required()?.user(context.headers()).await?);
+        RpcResponse::ok(v1::GetSessionResponse {
+            user: Some(user).into(),
+            ..Default::default()
+        })
     }
-    auth.limit(&digest(&format!(
-        "{}:{}",
-        credentials.provider, credentials.username
-    )))?;
-    let _slot = auth
-        .0
-        .password_slots
-        .try_acquire()
-        .map_err(|_| AuthError::RateLimited)?;
-    let provider = auth
-        .0
-        .passwords
-        .iter()
-        .find(|p| p.id() == credentials.provider)
-        .ok_or(AuthError::InvalidLogin)?;
-    let user = provider
-        .authenticate(&credentials.username, &credentials.password)
-        .await?
-        .ok_or(AuthError::InvalidLogin)?;
-    let cookie = auth.establish(&headers, user.clone()).await?;
-    Ok(([(header::SET_COOKIE, cookie)], Json(user)).into_response())
-}
 
-async fn logout(State(state): State<AuthState>, headers: HeaderMap) -> Result<Response, AuthError> {
-    let auth = state.required()?;
-    auth.csrf(&headers)?;
-    auth.revoke(&headers).await?;
-    Ok((
-        StatusCode::NO_CONTENT,
-        [(
+    async fn login<'a>(
+        &'a self,
+        context: RequestContext,
+        credentials: ServiceRequest<'_, v1::LoginRequest>,
+    ) -> ServiceResult<impl Encodable<v1::LoginResponse> + Send + use<'a>> {
+        let auth = self.required()?;
+        let headers = context.headers();
+        auth.csrf(headers)?;
+        if credentials.username.is_empty()
+            || credentials.username.len() > 256
+            || credentials.password.is_empty()
+            || credentials.password.len() > 4096
+        {
+            return Err(AuthError::InvalidLogin.into());
+        }
+        auth.limit(&digest(&format!(
+            "{}:{}",
+            credentials.provider, credentials.username
+        )))?;
+        let _slot = auth
+            .0
+            .password_slots
+            .try_acquire()
+            .map_err(|_| AuthError::RateLimited)?;
+        let provider = auth
+            .0
+            .passwords
+            .iter()
+            .find(|p| p.id() == credentials.provider)
+            .ok_or(AuthError::InvalidLogin)?;
+        let user = provider
+            .authenticate(credentials.username, credentials.password)
+            .await?
+            .ok_or(AuthError::InvalidLogin)?;
+        let cookie = auth.establish(headers, user.clone()).await?;
+        Ok(RpcResponse::new(v1::LoginResponse {
+            user: Some(v1::AuthUser::from(user)).into(),
+            ..Default::default()
+        })
+        .with_header(header::SET_COOKIE, cookie))
+    }
+
+    async fn logout<'a>(
+        &'a self,
+        context: RequestContext,
+        _request: ServiceRequest<'_, v1::LogoutRequest>,
+    ) -> ServiceResult<impl Encodable<v1::LogoutResponse> + Send + use<'a>> {
+        let auth = self.required()?;
+        auth.csrf(context.headers())?;
+        auth.revoke(context.headers()).await?;
+        Ok(RpcResponse::new(v1::LogoutResponse::default()).with_header(
             header::SET_COOKIE,
             auth.cookie(auth.session_cookie(), "", 0),
-        )],
-    )
-        .into_response())
+        ))
+    }
 }
 
 async fn oidc_login(
@@ -548,17 +615,46 @@ async fn oidc_callback(
     Ok(response)
 }
 
-/// Enforces login on the entire API, including direct requests that bypass the UI.
-pub(crate) async fn require_auth(
+/// Applies session and fleet authorization to the registered Connect procedures.
+pub(crate) async fn require_rpc_auth(
     State(state): State<AuthState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, AuthError> {
-    if !state.enabled {
-        return Ok(next.run(request).await);
+) -> Response {
+    let procedure = request.uri().path().trim_start_matches("/rayflow.v1.");
+    if procedure.starts_with("AuthService/") {
+        return no_cache(request, next).await;
     }
+    if !state.enabled {
+        return next.run(request).await;
+    }
+
+    match authorize(&state, request.headers(), procedure).await {
+        Ok(user) => {
+            if let Some(user) = user {
+                request.extensions_mut().insert(user);
+            }
+        }
+        Err(error) => {
+            return ConnectError::from(error)
+                .into_http_response(request.headers())
+                .map(Body::new);
+        }
+    }
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn authorize(
+    state: &AuthState,
+    headers: &HeaderMap,
+    procedure: &str,
+) -> Result<Option<User>, AuthError> {
     let auth = state.required()?;
-    if let Some(header) = request.headers().get(header::AUTHORIZATION) {
+    if let Some(header) = headers.get(header::AUTHORIZATION) {
         let token = header
             .to_str()
             .ok()
@@ -573,56 +669,61 @@ pub(crate) async fn require_auth(
         {
             return Err(AuthError::Unauthorized);
         }
-        if !agent_route(request.method(), request.uri().path()) {
+        if !fleet_procedure(procedure) {
             return Err(AuthError::Forbidden);
         }
-    } else {
-        let user = auth.user(request.headers()).await?;
-        if !matches!(
-            *request.method(),
-            Method::GET | Method::HEAD | Method::OPTIONS
-        ) {
-            auth.csrf(request.headers())?;
-        }
-        request.extensions_mut().insert(user);
+        return Ok(None);
     }
-    let mut response = next.run(request).await;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    let user = auth.user(headers).await?;
+    if !read_procedure(procedure) {
+        auth.csrf(headers)?;
+    }
+    Ok(Some(user))
 }
 
-fn agent_route(method: &Method, path: &str) -> bool {
-    if *method == Method::POST {
-        return matches!(
-            path,
-            "/jobs/poll"
-                | "/job/cancel"
-                | "/job/yield"
-                | "/job/succeed"
-                | "/job/fail"
-                | "/job/terminate"
-                | "/job/result/prepare"
-                | "/job/result/commit"
-                | "/job/output/prepare"
-                | "/job/output/commit"
-                | "/job/output/multipart/create"
-                | "/job/output/multipart/upload"
-                | "/job/output/multipart/complete"
-                | "/job/output/multipart/abort"
-                | "/job/input/presign"
-                | "/job/asset/presign"
-        );
-    }
-    *method == Method::GET
-        && (path == "/graphs"
-            || path
-                .strip_prefix("/graphs/")
-                .is_some_and(|id| Uuid::parse_str(id).is_ok())
-            || path
-                .strip_prefix("/runs/")
-                .is_some_and(|id| Uuid::parse_str(id).is_ok()))
+fn fleet_procedure(procedure: &str) -> bool {
+    matches!(
+        procedure,
+        "JobService/PollJobs"
+            | "JobService/CancelJob"
+            | "JobService/YieldJob"
+            | "JobService/SucceedJob"
+            | "JobService/FailJob"
+            | "JobService/TerminateJob"
+            | "JobService/PrepareJobArtifact"
+            | "JobService/CommitJobArtifact"
+            | "JobService/PrepareOutput"
+            | "JobService/CommitOutput"
+            | "JobService/CreateMultipartOutput"
+            | "JobService/UploadMultipartOutput"
+            | "JobService/CompleteMultipartOutput"
+            | "JobService/AbortMultipartOutput"
+            | "JobService/PresignInput"
+            | "AssetService/PresignJobAsset"
+            | "GraphService/ListGraphs"
+            | "GraphService/ReadGraph"
+            | "RunService/InspectRun"
+    )
+}
+
+fn read_procedure(procedure: &str) -> bool {
+    matches!(
+        procedure,
+        "GraphService/ListGraphs"
+            | "GraphService/ListDrafts"
+            | "GraphService/ReadGraphDraft"
+            | "GraphService/ReadGraph"
+            | "GraphService/SharedGraphNodes"
+            | "GraphService/CompareGraphs"
+            | "RunService/ListRuns"
+            | "RunService/InspectRun"
+            | "RunService/PresignJobArtifact"
+            | "RunService/GetGraphState"
+            | "JobService/ListJobs"
+            | "AgentService/ListAgents"
+            | "AssetService/ListAssets"
+            | "AssetService/ReadAsset"
+    )
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

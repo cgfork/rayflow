@@ -4,7 +4,6 @@ use std::{
     time::Duration,
 };
 
-use rayflow_api::job::JobArtifactName;
 use rayflow_core::graph::{
     GraphStore,
     domain::{dag::DAG, node::Node},
@@ -16,6 +15,7 @@ use tokio::{
     time::{self, Instant},
 };
 use uuid::Uuid;
+use workflow::JobArtifactName;
 
 use super::{
     ASSET_STAGE_FILE, CONTAINER_FILE, JobManager, JobOutcome, JobResult, invalid_directory,

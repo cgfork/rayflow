@@ -1,7 +1,6 @@
 use super::{JobTransfer, artifact, check_digest};
-use crate::errors::Error;
-use catalog::{PresignOperation, PresignedUrl, path::validate_relative_path};
-use rayflow_api::{asset::AssetTransfer, run::Transfer};
+use crate::{client::AssetGrant, errors::Error};
+use catalog::{PresignOperation, PresignedUrl, Transfer, path::validate_relative_path};
 use rayflow_core::graph::{Asset as AssetRef, domain::node::Node};
 use rayflow_core::scheduler::domain::Job;
 use sha2::{Digest, Sha256};
@@ -80,7 +79,7 @@ impl JobTransfer {
         AssetCache::new(self.client.settings()).trim().await
     }
 
-    async fn asset_grant(&self, job_id: Uuid, asset: &AssetRef) -> Result<AssetTransfer, Error> {
+    async fn asset_grant(&self, job_id: Uuid, asset: &AssetRef) -> Result<AssetGrant, Error> {
         let grant = self
             .client
             .download_asset(job_id, self.agent_id, &asset.asset_name)
@@ -122,7 +121,7 @@ impl JobTransfer {
 
 async fn stage_mounted_asset(
     root: &Path,
-    grant: &AssetTransfer,
+    grant: &AssetGrant,
     destination: &Path,
 ) -> Result<(), Error> {
     let catalog = &grant.transfer.catalog;

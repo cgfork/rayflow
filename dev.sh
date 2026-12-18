@@ -216,9 +216,11 @@ wait_for_health "$api_url/health"
 start pilot "$target_dir/debug/pilot"
 start ui env RAYFLOW_API_URL="$api_url" npm run dev --prefix ui -- --host "$bind_host" --port "$ui_port" --strictPort
 wait_for_health "$ui_url/api/v1/health"
-browser_url="$(curl --noproxy '*' --fail --silent --show-error --max-time 5 "$ui_url/api/v1/auth/providers" | node -e '
-const { enabled, public_url } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-process.stdout.write(enabled ? public_url : process.argv[1]);
+browser_url="$(curl --noproxy '*' --fail --silent --show-error --max-time 5 \
+    -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' \
+    -d '{}' "$ui_url/api/v1/rayflow.v1.AuthService/GetProviders" | node -e '
+const { enabled, publicUrl } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+process.stdout.write(enabled ? publicUrl : process.argv[1]);
 ' "$ui_url")" || fail 'Unable to read the sign-in settings from the local UI.'
 if "$with_agent"; then
     start agent env RAYFLOW_AGENT_ID="$agent_id" RAYFLOW_AGENT_SERVER_URL="$api_url" "$target_dir/debug/agent"

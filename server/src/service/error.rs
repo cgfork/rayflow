@@ -1,11 +1,7 @@
 //! Application errors and their HTTP status, business code, and message.
 
-use axum::{
-    Json,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
-use rayflow_api::ErrorBody;
+use axum::http::{HeaderValue, StatusCode};
+use connectrpc::{ConnectError, ErrorCode};
 use rayflow_core::pagination::InvalidPage;
 use uuid::Uuid;
 
@@ -141,17 +137,25 @@ impl AppError {
     }
 }
 
-impl IntoResponse for AppError {
-    fn into_response(self) -> Response {
-        let (status, error_code) = self.http_error();
-        (
-            status,
-            Json(ErrorBody {
-                error_code: error_code.into(),
-                error: self.to_string(),
-            }),
-        )
-            .into_response()
+impl From<AppError> for ConnectError {
+    fn from(error: AppError) -> Self {
+        let (status, business_code) = error.http_error();
+        let code = match status {
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                ErrorCode::InvalidArgument
+            }
+            StatusCode::FORBIDDEN => ErrorCode::PermissionDenied,
+            StatusCode::NOT_FOUND => ErrorCode::NotFound,
+            StatusCode::CONFLICT => ErrorCode::Aborted,
+            StatusCode::SERVICE_UNAVAILABLE => ErrorCode::Unavailable,
+            _ => ErrorCode::Internal,
+        };
+        let mut response = Self::new(code, error.to_string());
+        response.response_headers_mut().insert(
+            "rayflow-error-code",
+            HeaderValue::from_static(business_code),
+        );
+        response
     }
 }
 

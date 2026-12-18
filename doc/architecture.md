@@ -25,7 +25,7 @@ flowchart LR
     tasks --> thruster[Thruster]
     thruster --> jobs[Scheduled jobs]
     jobs --> server[Server]
-    server -->|POST /jobs/poll| agent[Agent]
+    server -->|PollJobs| agent[Agent]
     agent -->|Report outcome| server
     server --> results
 ```

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { api } from './api';
+import { send } from './api';
 import type { User } from './Auth';
 import type { Graph } from './types';
 
@@ -21,11 +21,7 @@ export function useAuditActorName(graphs: Graph[] | undefined, user: User | null
   useEffect(() => {
     if (!key) return;
     const request = new AbortController();
-    void api<Record<string, string>>('/users/resolve', {
-      method: 'POST',
-      body: JSON.stringify({ ids: key.split(',') }),
-      signal: request.signal,
-    }).then((names) => {
+    void send<Record<string, string>>('UserService/ResolveUsers', { ids: key.split(',') }, { signal: request.signal }).then((names) => {
       if (!request.signal.aborted) setLookup({ key, names });
     }).catch(() => {
       // The stored audit ID remains available when name lookup fails.

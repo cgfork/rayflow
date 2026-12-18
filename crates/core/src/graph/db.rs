@@ -12,6 +12,7 @@ use serde_json::Value;
 use toasty::{Executor, Json};
 use uuid::Uuid;
 
+pub use super::domain::merge;
 use super::{DraftGraphStore, GraphStore, domain::dag::DAG};
 pub use crate::errors::Error;
 use crate::{
@@ -246,17 +247,6 @@ impl<B: Executor> DraftGraphStore<Uuid> for B {
             }
         }
         Ok(())
-    }
-}
-
-pub fn merge(a: &mut Value, b: Value) {
-    match (a, b) {
-        (Value::Object(a_map), Value::Object(b_map)) => {
-            for (k, v) in b_map {
-                merge(a_map.entry(k).or_insert(Value::Null), v);
-            }
-        }
-        (a_val, b_val) => *a_val = b_val,
     }
 }
 

@@ -1,43 +1,27 @@
+#[path = "support/connect.rs"]
+mod connect;
 mod support;
 
 use argon2::{Argon2, PasswordHasher, password_hash::SaltString};
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    http::{HeaderMap, Request, StatusCode, header},
+    http::{StatusCode, header},
 };
-use serde_json::{Value, json};
+use connect::call as request;
+use serde_json::json;
 use server::{
     App, Config,
     auth::{Auth, AuthConfig, LocalUser, User, UserRecord},
     router,
 };
 use toasty::Db;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 const PUBLIC_ORIGIN: &str = "http://192.0.2.10:5173";
 const FLEET_TOKEN: &str = "rayflow-auth-http-test-agent-token";
 
-async fn request(app: &Router, request: Request<Body>, expected: StatusCode) -> (HeaderMap, Value) {
-    let route = format!("{} {}", request.method(), request.uri());
-    let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
-    let bytes = to_bytes(body, 1024 * 1024).await.unwrap();
-    assert_eq!(
-        parts.status,
-        expected,
-        "{route} response: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    let body = if bytes.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_slice(&bytes).unwrap()
-    };
-    (parts.headers, body)
-}
-
 async fn check_user_resolution(app: &Router, mut db: Db, cookie: &str) {
+    const RESOLVE_USERS: &str = "UserService/ResolveUsers";
     let author = User::new(
         "local",
         "author",
@@ -59,26 +43,23 @@ async fn check_user_resolution(app: &Router, mut db: Db, cookie: &str) {
             .unwrap();
     }
 
-    let resolve = || {
-        Request::post("/api/v1/users/resolve")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, PUBLIC_ORIGIN)
-    };
+    let resolve = || connect::request(RESOLVE_USERS).header(header::ORIGIN, PUBLIC_ORIGIN);
     let session_resolve = || {
         resolve()
             .header(header::COOKIE, cookie)
             .header("x-rayflow-request", "1")
     };
     let ids = json!({"ids": [author.id, malformed_id, author.id, unknown_id]});
-    let lookup = || Body::from(ids.to_string());
+    let lookup = || connect::body(RESOLVE_USERS, ids.clone());
 
-    request(
+    let (_, error) = request(
         app,
         resolve().body(lookup()).unwrap(),
         StatusCode::UNAUTHORIZED,
     )
     .await;
-    request(
+    assert_eq!(error["code"], "unauthenticated");
+    let (_, error) = request(
         app,
         resolve()
             .header(header::AUTHORIZATION, format!("Bearer {FLEET_TOKEN}"))
@@ -87,6 +68,7 @@ async fn check_user_resolution(app: &Router, mut db: Db, cookie: &str) {
         StatusCode::FORBIDDEN,
     )
     .await;
+    assert_eq!(error["code"], "permission_denied");
     request(
         app,
         resolve()
@@ -113,11 +95,12 @@ async fn check_user_resolution(app: &Router, mut db: Db, cookie: &str) {
         let (_, error) = request(
             app,
             session_resolve()
-                .body(Body::from(json!({"ids": ids}).to_string()))
+                .body(connect::body(RESOLVE_USERS, json!({"ids": ids})))
                 .unwrap(),
             StatusCode::BAD_REQUEST,
         )
         .await;
+        assert_eq!(error["code"], "invalid_argument");
         assert_eq!(error["error_code"], "RAYFLOW_INVALID_REQUEST");
     }
 
@@ -159,20 +142,45 @@ async fn login_workflow(db: Db) {
     let app = router(App::new(db.clone(), Config::default(), db.clone()).with_auth(auth));
 
     let id = Uuid::new_v4();
+    for (procedure, input, business_code) in [
+        (
+            "GraphService/ReadGraph",
+            json!({"graph_id": id}),
+            "RAYFLOW_GRAPH_NOT_FOUND",
+        ),
+        (
+            "RunService/InspectRun",
+            json!({"run_id": id}),
+            "RAYFLOW_RUN_NOT_FOUND",
+        ),
+    ] {
+        let (_, error) = request(
+            &app,
+            connect::request(procedure)
+                .header(header::AUTHORIZATION, format!("Bearer {FLEET_TOKEN}"))
+                .body(connect::body(procedure, input))
+                .unwrap(),
+            StatusCode::NOT_FOUND,
+        )
+        .await;
+        assert_eq!(error["code"], "not_found");
+        assert_eq!(error["error_code"], business_code);
+    }
+
     for (path, body) in [
         (
-            "/api/v1/job/result/prepare",
+            "JobService/PrepareJobArtifact",
             json!({"job_id": id, "agent_id": id, "size": 1}),
         ),
         (
-            "/api/v1/job/result/commit",
+            "JobService/CommitJobArtifact",
             json!({"job_id": id, "agent_id": id, "catalog_uuid": id}),
         ),
     ] {
-        let upload = || Request::post(path).header(header::CONTENT_TYPE, "application/json");
+        let upload = || connect::request(path);
         request(
             &app,
-            upload().body(Body::from(body.to_string())).unwrap(),
+            upload().body(connect::body(path, body.clone())).unwrap(),
             StatusCode::UNAUTHORIZED,
         )
         .await;
@@ -180,7 +188,7 @@ async fn login_workflow(db: Db) {
             &app,
             upload()
                 .header(header::AUTHORIZATION, format!("Bearer {FLEET_TOKEN}"))
-                .body(Body::from(body.to_string()))
+                .body(connect::body(path, body))
                 .unwrap(),
             StatusCode::NOT_FOUND,
         )
@@ -190,8 +198,8 @@ async fn login_workflow(db: Db) {
 
     let (_, providers) = request(
         &app,
-        Request::get("/api/v1/auth/providers")
-            .body(Body::empty())
+        connect::request("AuthService/GetProviders")
+            .body(connect::body("AuthService/GetProviders", json!({})))
             .unwrap(),
         StatusCode::OK,
     )
@@ -206,12 +214,9 @@ async fn login_workflow(db: Db) {
         })
     );
 
-    let login = |origin| {
-        Request::post("/api/v1/auth/login")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header(header::ORIGIN, origin)
-    };
-    let login_body = || Body::from(credentials.to_string());
+    const LOGIN: &str = "AuthService/Login";
+    let login = |origin| connect::request(LOGIN).header(header::ORIGIN, origin);
+    let login_body = || connect::body(LOGIN, credentials.clone());
     request(
         &app,
         login("http://127.0.0.1:5173")
@@ -242,24 +247,46 @@ async fn login_workflow(db: Db) {
     assert!(cookie.contains("; HttpOnly; SameSite=Lax;"));
     let cookie = cookie.split_once(';').unwrap().0;
     let me = || {
-        Request::get("/api/v1/auth/me")
+        connect::request("AuthService/GetSession")
             .header(header::COOKIE, cookie)
-            .body(Body::empty())
+            .body(connect::body("AuthService/GetSession", json!({})))
             .unwrap()
     };
     let (_, current_user) = request(&app, me(), StatusCode::OK).await;
     assert_eq!(current_user, user);
+
+    const WRITE_DRAFT: &str = "GraphService/WriteGraphDraft";
+    let draft = json!({
+        "graph_id": id,
+        "graph": {"id": id, "name": "Audit identity", "nodes": [], "edges": []},
+        "actor": "untrusted-actor"
+    });
+    let (headers, saved) = request(
+        &app,
+        connect::request(WRITE_DRAFT)
+            .header(header::ORIGIN, PUBLIC_ORIGIN)
+            .header(header::COOKIE, cookie)
+            .header("x-rayflow-request", "1")
+            .body(connect::body(WRITE_DRAFT, draft))
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(saved["created_by"], user["id"]);
+    assert_eq!(saved["updated_by"], user["id"]);
+
     check_user_resolution(&app, db, cookie).await;
 
     let (headers, _) = request(
         &app,
-        Request::post("/api/v1/auth/logout")
+        connect::request("AuthService/Logout")
             .header(header::ORIGIN, PUBLIC_ORIGIN)
             .header(header::COOKIE, cookie)
             .header("x-rayflow-request", "1")
-            .body(Body::empty())
+            .body(connect::body("AuthService/Logout", json!({})))
             .unwrap(),
-        StatusCode::NO_CONTENT,
+        StatusCode::OK,
     )
     .await;
     assert!(

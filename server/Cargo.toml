@@ -19,6 +19,8 @@ mime_guess = { version = "2", optional = true }
 catalog = { workspace = true, features = ["s3"] }
 metrics = { workspace = true }
 axum = { workspace = true }
+buffa = { workspace = true }
+connectrpc = { workspace = true, features = ["axum"] }
 fastrand = { workspace = true }
 config = { workspace = true }
 jiff = { workspace = true }

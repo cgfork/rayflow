@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown, Loader2, Search, Workflow, X } from 'lucide-react';
 import { readGraphPage } from './graphApi';
+import { rpcKey } from './api';
 import { ErrorBanner, UuidText } from './components';
 import type { Graph, Page } from './types';
 import './WorkflowPicker.css';
@@ -28,10 +29,10 @@ export default function WorkflowPicker({ value, onChange }: {
     async function load() {
       setLoading(true); setError(undefined);
       const workflows = new Map<string, Graph>();
-      let before: number | null = null;
+      let before: Page<Graph>['next_cursor'] = null;
       try {
         do {
-          const page: Page<Graph> = await readGraphPage(`/graphs?limit=200${before === null ? '' : `&before=${before}`}`, { signal: controller.signal });
+          const page: Page<Graph> = await readGraphPage(rpcKey('GraphService/ListGraphs', { limit: 200, before: before ?? undefined }), { signal: controller.signal });
           if (controller.signal.aborted) return;
           for (const graph of page.items) {
             const previous = workflows.get(graph.id);

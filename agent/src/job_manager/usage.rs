@@ -7,7 +7,6 @@ use std::{
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
-use rayflow_api::job::JobArtifactName;
 use rayflow_core::graph::{GraphStore, domain::dag::DAG};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -17,6 +16,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, interval_at, sleep},
 };
 use uuid::Uuid;
+use workflow::JobArtifactName;
 
 use crate::{
     containerd::{Container, Containerd},

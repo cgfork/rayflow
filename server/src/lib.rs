@@ -1,21 +1,19 @@
 //! Rayflow HTTP API.
 //!
-//! Exposes the runtime over HTTP: [`router`] merges the service routes with the
-//! REST API in [`api`], which the server binary serves.
+//! [`router`] mounts the ConnectRPC services and the server's HTTP routes.
 
 #![feature(return_type_notation)]
 
-pub mod api;
-pub mod app;
 pub mod auth;
 pub mod config;
 pub mod migration;
+pub mod service;
 #[cfg(feature = "embed-ui")]
 mod ui;
 
-pub use app::App;
 pub use config::Config;
 pub use metrics::Metrics as PrometheusMetrics;
+pub use service::App;
 
 use axum::extract::{MatchedPath, State};
 use axum::http::Request;
@@ -42,14 +40,14 @@ pub fn models() -> toasty::ModelSet {
     models.add(auth::Session::schema());
     models.add(auth::LoginFlow::schema());
     models.add(auth::UserRecord::schema());
-    models.add(app::job_artifact::JobArtifact::schema());
+    models.add(service::job_artifact::JobArtifact::schema());
     for model in catalog::models() {
         models.add(model);
     }
     models
 }
 
-/// Builds the application router: service routes plus the REST API.
+/// Builds the application router with ConnectRPC and HTTP service routes.
 pub fn router<S>(state: App<S>) -> Router
 where
     S: GraphStore<Uuid, G = DAG> + Clone + Send + Sync + 'static,
@@ -69,7 +67,7 @@ where
     <S as GraphStore<Uuid>>::Err: Send + Sync + 'static,
 {
     let http_metrics = Arc::new(metrics.register_http_metrics());
-    let api = api::router(state);
+    let api = service::router(state);
     let router =
         service_routes(metrics)
             .merge(versioned_api(api))

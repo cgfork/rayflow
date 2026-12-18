@@ -1,5 +1,8 @@
+//! Application operations and their ConnectRPC services.
+
 mod agent;
 mod asset;
+mod connect;
 mod error;
 mod graph;
 mod job;
@@ -8,13 +11,24 @@ mod operation;
 mod run;
 mod user;
 
-pub use agent::AgentInstance;
+pub use agent::{AgentInstance, AgentView};
 pub use error::AppError;
-pub use rayflow_api::{ErrorBody, Page, PageQuery, agent::AgentView, job::JobView, run::RunView};
+pub use job::JobView;
+pub use rayflow_core::pagination::Page;
+pub use run::{FileDirection, RunView};
 
 use std::sync::Arc;
 
+use axum::Router;
+use rayflow_core::graph::{GraphStore, domain::dag::DAG};
+use toasty::Db;
 use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::{
+    Config,
+    auth::{self, AuthState},
+};
 
 /// The consumed command offset, shared between the app and its waiters.
 #[derive(Clone)]
@@ -55,11 +69,6 @@ impl Offsets {
         let _ = receiver.wait_for(|current| *current >= offset).await;
     }
 }
-
-use toasty::Db;
-use uuid::Uuid;
-
-use crate::Config;
 
 /// Application over a MySQL backend and a graph store.
 ///
@@ -137,28 +146,24 @@ impl<S> App<S> {
     }
 }
 
-/*
-
-*/
+/// Builds the API router, backed by `App`.
+pub fn router<S>(state: App<S>) -> Router
+where
+    S: GraphStore<Uuid, G = DAG> + Clone + Send + Sync + 'static,
+    S::load(..): Send,
+    S::graphs(..): Send,
+    S::Err: Send + Sync + 'static,
+{
+    let auth = AuthState {
+        auth: state.auth.clone(),
+        enabled: state.config.auth.enabled,
+    };
+    connect::routes(state, auth.clone()).merge(auth::oidc_routes(auth))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rejects_zero_page_limits() {
-        let query = PageQuery {
-            before: None,
-            limit: Some(0),
-        };
-        assert!(query.request().is_err());
-    }
-
-    #[test]
-    fn applies_default_page_limit() {
-        let query = PageQuery::default();
-        assert_eq!(query.request().unwrap().limit(), 50);
-    }
 
     #[tokio::test]
     async fn offsets_only_move_forward() {

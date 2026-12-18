@@ -19,17 +19,19 @@ use agent::{
     errors::Error,
     settings::Settings,
 };
-use axum::{Json, Router, routing::post};
+use axum::{Router, routing::post};
 use futures_util::{FutureExt, Stream, StreamExt, stream};
 use jiff::Timestamp;
-use rayflow_api::agent::{GpuDevice, ResourceCapacity};
 use rayflow_core::{
     graph::{
         Asset, GraphStore, Kind, Output,
         domain::{dag::DAG, node::Node, settings::NodeSettings},
     },
     pagination::{Page, PageRequest},
-    scheduler::{db::Status, domain::Job},
+    scheduler::{
+        db::{GpuDevice, Status},
+        domain::Job,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,6 +43,11 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+use workflow::ResourceCapacity;
+
+#[path = "support/connect.rs"]
+mod connect;
+use connect::{RpcRequest, rpc_response};
 
 #[derive(Clone)]
 struct Graphs([DAG; 2]);
@@ -424,7 +431,7 @@ async fn starts_delivered_jobs_with_the_server_assigned_gpu() {
     workflow.settings.gpu_devices = vec![
         GpuDevice {
             cdi_device: "vendor.example/gpu=0".into(),
-            memory_bytes: 1024,
+            memory_bytes: (1 << 53) + 1,
         },
         GpuDevice {
             cdi_device: "vendor.example/gpu=1".into(),
@@ -433,13 +440,13 @@ async fn starts_delivered_jobs_with_the_server_assigned_gpu() {
     ];
     let (requests, mut received) = mpsc::channel(1);
     let router = Router::new().route(
-        "/api/v1/jobs/poll",
-        post(move |Json(request): Json<Value>| {
+        "/api/v1/rayflow.v1.JobService/PollJobs",
+        post(move |RpcRequest(request): RpcRequest<Value>| {
             let requests = requests.clone();
             async move {
                 let (reply, body) = oneshot::channel::<Value>();
                 requests.send((request, reply)).await.unwrap();
-                Json(body.await.unwrap())
+                rpc_response("JobService/PollJobs", body.await.unwrap())
             }
         }),
     );

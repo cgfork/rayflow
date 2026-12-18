@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { FileDown, Files, Pencil, Plus, Upload, X } from 'lucide-react';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
-import { isHttpDownloadUrl, memory, send, usePaged, useRemote } from './api';
+import { isHttpDownloadUrl, memory, rpcKey, send, usePaged, useRemote } from './api';
 import { Empty, ErrorBanner, Loading, Modal, PageHeader, Pagination } from './components';
 import { isAssetPath } from './graph';
 import type { AssetRef, AssetTransfer, AssetVersion, PrepareAssetResponse, PublishedAsset } from './types';
@@ -11,14 +11,14 @@ export default function Assets({ notify }: { notify: (message: string) => void }
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string>();
   const [downloading, setDownloading] = useState<string>();
-  const versions = usePaged<AssetVersion>('/assets');
+  const versions = usePaged<AssetVersion>('AssetService/ListAssets');
   const rows = versions.data?.items ?? [];
 
   async function download(asset: AssetVersion) {
     setDownloading(asset.asset_id);
     setError(undefined);
     try {
-      const { presigned } = await send<AssetTransfer>(`/assets/${asset.asset_id}/download`, {});
+      const { presigned } = await send<AssetTransfer>('AssetService/DownloadAsset', { asset_id: asset.asset_id });
       if (presigned.operation !== 'download' || !isHttpDownloadUrl(presigned.url)) throw new Error('The server returned an invalid download URL.');
       const link = document.createElement('a');
       link.href = presigned.url;
@@ -81,7 +81,7 @@ function UploadAsset({ close, notify, published }: { close: () => void; notify: 
     setError(undefined);
     setStatus('Discarding pending upload…');
     try {
-      await send<void>(`/assets/${encodeURIComponent(reservation.name)}/versions/${reservation.version}/cancel`, {});
+      await send<void>('AssetService/CancelAsset', { name: reservation.name, version: reservation.version });
       setAttemptedVersion(undefined);
       notify('Pending upload discarded.');
     } catch (failure) {
@@ -115,7 +115,7 @@ function UploadAsset({ close, notify, published }: { close: () => void; notify: 
         stream.releaseLock();
       }
       setAttemptedVersion({ name, version: number });
-      const result = await send<PrepareAssetResponse>('/assets/prepare', {
+      const result = await send<PrepareAssetResponse>('AssetService/PrepareAsset', {
         name, version: number, size: file.size, format: file.type || 'application/octet-stream',
         sha256: bytesToHex(hash.digest()),
       });
@@ -131,7 +131,7 @@ function UploadAsset({ close, notify, published }: { close: () => void; notify: 
       });
       if (!response.ok) throw new Error(`Object storage rejected the upload (HTTP ${response.status}).`);
       setStatus('Verifying and publishing…');
-      const asset = await send<PublishedAsset>(`/assets/${result.asset_id}/commit`, { upload_id: result.upload_id });
+      const asset = await send<PublishedAsset>('AssetService/CommitAsset', { asset_id: result.asset_id, upload_id: result.upload_id });
       published(asset);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Asset upload failed.');
@@ -178,7 +178,7 @@ export function NodeAssets({ assets, change }: { assets: AssetRef[]; change: (as
 }
 
 function AssetLabel({ assetId }: { assetId: string }) {
-  const { data } = useRemote<AssetVersion>(`/assets/${encodeURIComponent(assetId)}`);
+  const { data } = useRemote<AssetVersion>(rpcKey('AssetService/ReadAsset', { asset_id: assetId }));
   return <small className="muted" title={assetId}>{data ? `${data.name} · v${data.version}` : assetId}</small>;
 }
 
@@ -190,7 +190,7 @@ function AssetPicker({ initial, existing, save, close }: {
 }) {
   const [selected, setSelected] = useState(initial?.asset_id ?? '');
   const [fileName, setFileName] = useState(initial?.file_name ?? '');
-  const versions = usePaged<AssetVersion>('/assets');
+  const versions = usePaged<AssetVersion>('AssetService/ListAssets');
   const current = versions.data?.items ?? [];
   const overlap = existing.some(({ file_name }) =>
     file_name === fileName || file_name.startsWith(`${fileName}/`) || fileName.startsWith(`${file_name}/`),

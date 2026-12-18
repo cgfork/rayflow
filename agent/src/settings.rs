@@ -7,13 +7,12 @@ use std::{
 };
 
 use config::{Config as Builder, Environment, File};
-use rayflow_api::{
-    agent::{GpuDevice, ResourceCapacity},
-    job::PollJobsRequest,
-};
+use rayflow_api::connect::v1;
+use rayflow_core::scheduler::db::GpuDevice;
 use serde::Deserialize;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use uuid::Uuid;
+pub use workflow::ResourceCapacity;
 use workflow::validate_gpu_devices;
 
 use crate::errors::Error;
@@ -88,15 +87,34 @@ impl std::fmt::Debug for Settings {
 }
 
 impl Settings {
-    pub(crate) fn poll_request(&self, active_jobs: Vec<Uuid>) -> PollJobsRequest {
-        PollJobsRequest {
-            agent_id: self.id,
-            batch: self.batch,
-            resources: self.resources,
-            gpu_devices: self.gpu_devices.clone(),
-            active_jobs,
-            wait_ms: None,
-        }
+    pub(crate) fn poll_request(
+        &self,
+        active_jobs: Vec<Uuid>,
+    ) -> Result<v1::PollJobsRequest, Error> {
+        Ok(v1::PollJobsRequest {
+            agent_id: self.id.to_string(),
+            batch: self
+                .batch
+                .try_into()
+                .map_err(|_| Error::Settings("poll batch does not fit in uint32"))?,
+            resources: v1::ResourceCapacity {
+                cpu_cores: self.resources.cpu_cores,
+                memory_bytes: self.resources.memory_bytes,
+                ..Default::default()
+            }
+            .into(),
+            gpu_devices: self
+                .gpu_devices
+                .iter()
+                .map(|device| v1::GpuDevice {
+                    cdi_device: device.cdi_device.clone(),
+                    memory_bytes: device.memory_bytes,
+                    ..Default::default()
+                })
+                .collect(),
+            active_jobs: active_jobs.into_iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        })
     }
 
     /// Loads rayflow configuration and RAYFLOW_AGENT_* overrides.
@@ -319,7 +337,6 @@ fn load_or_create_agent_id(workdir: &Path) -> Result<Uuid, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn valid_settings() -> Settings {
         Settings::new(
@@ -341,12 +358,10 @@ mod tests {
     #[test]
     fn polls_with_per_device_gpu_budgets() {
         let mut settings = valid_settings();
-        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
-        assert!(request.get("gpu_devices").is_none());
-        assert_eq!(
-            request["resources"],
-            json!({"cpu_cores": 2, "memory_bytes": 1024})
-        );
+        let request = settings.poll_request(Vec::new()).unwrap();
+        assert!(request.gpu_devices.is_empty());
+        assert_eq!(request.resources.cpu_cores, 2);
+        assert_eq!(request.resources.memory_bytes, 1024);
 
         let config = Builder::builder()
             .add_source(File::from_str(
@@ -357,17 +372,19 @@ mod tests {
             .unwrap();
         settings.gpu_devices = config.get("gpu_devices").unwrap();
         assert!(settings.validate().is_ok());
-        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
+        let request = settings.poll_request(Vec::new()).unwrap();
+        assert_eq!(request.resources.cpu_cores, 2);
+        assert_eq!(request.resources.memory_bytes, 1024);
         assert_eq!(
-            request["resources"],
-            json!({"cpu_cores": 2, "memory_bytes": 1024})
-        );
-        assert_eq!(
-            request["gpu_devices"],
-            json!([
-                { "cdi_device": "vendor.example/gpu=0", "memory_bytes": 4096 },
-                { "cdi_device": "vendor.example/gpu=1", "memory_bytes": 8192 }
-            ])
+            request
+                .gpu_devices
+                .iter()
+                .map(|device| (device.cdi_device.as_str(), device.memory_bytes))
+                .collect::<Vec<_>>(),
+            [
+                ("vendor.example/gpu=0", 4096),
+                ("vendor.example/gpu=1", 8192)
+            ]
         );
 
         settings.gpu_devices[1].cdi_device = settings.gpu_devices[0].cdi_device.clone();
@@ -375,15 +392,12 @@ mod tests {
 
         settings.gpu_devices.truncate(1);
         assert!(settings.validate().is_ok());
-        let request = serde_json::to_value(settings.poll_request(Vec::new())).unwrap();
-        assert_eq!(
-            request["resources"],
-            json!({"cpu_cores": 2, "memory_bytes": 1024})
-        );
-        assert_eq!(
-            request["gpu_devices"],
-            json!([{ "cdi_device": "vendor.example/gpu=0", "memory_bytes": 4096 }])
-        );
+        let request = settings.poll_request(Vec::new()).unwrap();
+        assert_eq!(request.resources.cpu_cores, 2);
+        assert_eq!(request.resources.memory_bytes, 1024);
+        assert_eq!(request.gpu_devices.len(), 1);
+        assert_eq!(request.gpu_devices[0].cdi_device, "vendor.example/gpu=0");
+        assert_eq!(request.gpu_devices[0].memory_bytes, 4096);
     }
 
     #[tokio::test]
